@@ -57,7 +57,7 @@ All integers are unsigned and big-endian. `^` marks a reference to another cell.
 | `nextSlot` | uint32 | The next free slot |
 | `root` | uint256 | Root of the policy tree after all applied entries |
 | `checkpointRoot` | uint256 | The current checkpoint |
-| `checkpointTime` | uint32 | When it became the current one |
+| `checkpointTime` | uint32 | When it was due to become the current one. See [Checkpoints](#checkpoints) |
 | `replacedCheckpoints` | map uint256 to uint32 | Earlier checkpoints, each with the time from which it is refused |
 | `queue` | `^` | See below |
 | `params` | `^` | See [Parameters](#parameters). Never changes |
@@ -76,7 +76,33 @@ All integers are unsigned and big-endian. `^` marks a reference to another cell.
 
 **Why one chain value for each waiting entry.** A prover needs time, and new entries arrive meanwhile. The registry has to recognise the chain value that was the last one when the prover started. It keeps the value after each waiting entry and deletes it when a batch has processed that entry. A new entry changes none of the stored values, so it cannot invalidate a proof. A prover cannot name a chain value of its own, because the contract looks it up by its number.
 
-**Limits.** At most 12,000 entries can wait, and at most 12,000 used approvals are remembered. TON allows 65,536 cells for one account, and a map with `n` values takes up to `2n - 1` cells. With both maps full, the data takes 48,025 cells. Without these limits, a flood could make the registry so large that TON refuses every further entry. On the masterchain the limit for an account is only 2,048 cells, so the registry must be deployed in workchain 0.
+**Limits.** They are constants in `contracts/registry-types.tolk`.
+
+| Limit | Value | What happens above it |
+| --- | ---: | --- |
+| Waiting entries at which registrations stop | 875 | Exit code 717 for registrations. Entries of both kinds count |
+| Waiting entries at which approvals stop | 1,750 | Exit code 704 |
+| Remembered approvals | 1,750 | Exit code 709 |
+
+- **The largest state must fit into one message**, because that is the only way to [restore a frozen registry](#freezing-and-deletion). TON allows [8,192 cells for a message](https://docs.ton.org/foundations/limits), and 65,536 for an account.
+- **Half of the queue is reserved for approvals.** Registrations are cheap to create and need no proof. They cannot take the last 875 places, so they alone cannot block key changes.
+- On the masterchain the limit for an account is only 2,048 cells, so the registry must be deployed in workchain 0.
+
+A map with `n` values takes up to `2n - 1` cells. This is the largest possible state, counted in a test:
+
+| Part | Cells |
+| --- | ---: |
+| Main cell, queue, parameters and key hashes | 4 |
+| 1,750 waiting entries | 3,499 |
+| 1,750 remembered approvals | 3,499 |
+| 12 replaced checkpoints | 23 |
+| **Stored data** | **7,025** |
+| Code | 58 |
+| State and message around them | 2 |
+| **Message that restores the registry** | **7,085** |
+| Left of the 8,192 cells | 1,107 (13.5%) |
+
+The same message has 957,859 bits, and TON allows 2,097,152. The cells are therefore what limits the size.
 
 ### Parameters
 
@@ -86,7 +112,7 @@ They are part of the initial data and never change. The numbers below are **exam
 | --- | --- | ---: | --- |
 | `proofSystemId` | uint8 | 0 | Groth16. With any other value the contract refuses approvals and batches |
 | `checkpointInterval` | uint32 | 60 s | Bounds the length of the checkpoint list |
-| `gracePeriod` | uint32 | 600 s | Time to create and deliver a proof. A longer time also helps a thief who has an old key |
+| `gracePeriod` | uint32 | 600 s | Time to create and deliver a proof, counted from the moment when a newer root was due. A longer time also helps a thief who has an old key |
 | `maxApprovalLifetime` | uint32 | 3,600 s | Bounds how long a used approval has to be remembered. An approval only has to reach the registry in this time, not the end of the queue |
 | `registrationFee` | coins | 0.1 GRAM | Using up all 1,048,576 slots would cost about 105,000 GRAM |
 | `updateFee` | coins | 0.05 GRAM | The reward, and 0.03 GRAM that stays in the registry |
@@ -113,7 +139,7 @@ Anyone can send any of these messages. They are ordinary internal messages.
 | --- | --- | --- |
 | Register a leaf | `0x50414140` | `leaf` uint256 |
 | Approve a change | `0x50414141` | `slotIndex` uint32, `oldLeaf` uint256, `newLeaf` uint256, `expiry` uint32, `^` proof |
-| Apply a batch | `0x50414142` | `appliedCount` uint64, `k` uint8, `newRoot` uint256, `^` proof |
+| Apply a batch | `0x50414142` | `appliedCount` uint64, `k` uint8, `newRoot` uint256, `rewardReceiver` address (267 bits, `addr_std` without anycast), `^` proof |
 | Publish a checkpoint | `0x50414143` | None |
 | Request from or for a wallet | `0x50414131` | See [wallet.md](wallet.md#request-to-the-registry) |
 
@@ -123,10 +149,11 @@ A proof has the same cell layout as in the wallet's payload. `appliedCount` is t
 | --- | --- | --- |
 | Entry queued, to the sender | `0x50414148` | `entryNumber` uint64, `slotIndex` uint32 |
 | Batch applied, to the sender | `0x50414149` | `appliedCount` uint64, `reward` coins |
+| Reward, to `rewardReceiver` | `0x5041414b` | `appliedCount` uint64 |
 | Checkpoint published, to the sender | `0x5041414a` | `root` uint256 |
 | Forward, to a wallet | `0x50414132` | See [wallet.md](wallet.md#forward-from-the-registry-to-the-wallet) |
 
-All of them are non-bounceable. The first three return the value that was not used.
+All of them are non-bounceable. The three answers to the sender return the value that was not used. The `reward` in the answer to a batch is only information: the reward itself travels in its own message.
 
 | Other incoming message | Reaction |
 | --- | --- |
@@ -138,19 +165,26 @@ Data after the last field of a known message is ignored.
 
 ### Flows
 
-**Register a leaf.** The contract checks the attached value, refuses an empty leaf, assigns the next free slot and adds the entry "slot: empty leaf to this leaf" to the queue. No proof is needed. The answer contains the slot. Two slots may hold the same leaf. This does not help anyone, because an approval and a wallet both name one slot.
+**Register a leaf.** The contract checks the attached value, refuses an empty leaf, assigns the next free slot and adds the entry "slot: empty leaf to this leaf" to the queue. It refuses the registration if 875 or more entries wait, because the other places are for approvals. No proof is needed. The answer contains the slot. Two slots may hold the same leaf. This does not help anyone, because an approval and a wallet both name one slot.
 
 **Approve a change.** The contract checks the following, in this order:
 
 1. The attached value and the proof system.
 2. The new leaf is not empty, and the slot has been assigned.
 3. The approval has not expired, and it expires at most `maxApprovalLifetime` from now.
-4. This change hash was not used before, and neither of the two lists is full.
+4. This change hash was not used before, and neither of the two lists has reached its limit of 1,750.
 5. The proof is valid for the change hash that the contract calculates itself.
 
 It then remembers the change hash and adds the entry to the queue. It does not know whether the old leaf is in the slot.
 
-**Apply a batch.** The contract takes the current root and the chain value before the batch from its storage, and looks up the chain value `k` entries later. If the proof is valid for these values and the new root, it replaces the root, deletes the `k` entries and pays the reward. If two provers race, the message of the second one has an old `appliedCount`. It is refused before the expensive proof check and gets its value back.
+**Apply a batch.** The contract takes the current root and the chain value before the batch from its storage, and looks up the chain value `k` entries later. If the proof is valid for these values, the new root and the receiver of the reward in the message, it replaces the root, deletes the `k` entries and pays the reward. If two provers race, the message of the second one has an old `appliedCount`. It is refused before the expensive proof check and gets its value back.
+
+**Who gets the reward.** The prover chooses the receiver when they create the proof, and the proof is valid for this receiver only. The message repeats the address, and the contract puts it into the public input. Someone who copies a proof can only send it with the original receiver. They then pay the gas, and the honest prover gets the reward.
+
+- The reward goes to the receiver, and the unused value returns to the sender. These are two messages, also if both are the same account. If the reward is 0, only the unused value is sent.
+- There is no value that means "whoever sends this". A prover who wants the reward at the sending address must know that address before proving, and names it as the receiver.
+- The message fee of the reward comes out of the reward. If the reward cannot be delivered, for example because it is smaller than this fee or because its workchain does not exist, it stays in the registry and the batch still counts.
+- The contract does not check that the receiver exists. A wrong address loses the reward.
 
 **Forward a request.** The contract checks that the root is a checkpoint and sends the payload to the wallet, together with all remaining value and the time of the check. It does not open the payload. If the root is refused, or if the forward cannot be sent, the value returns to the sender. In path A the sender is the wallet.
 
@@ -158,25 +192,35 @@ It then remembers the change hash and adds the entry to the queue. It does not k
 
 A checkpoint is a root that wallets may use.
 
-- Every accepted message of the five kinds above publishes the tree root as the new checkpoint, if it differs from the current one and at least `checkpointInterval` has passed since the last publication. If nobody sends anything, anyone can send the message that only does this.
-- The current checkpoint never expires.
-- A replaced checkpoint is refused from `gracePeriod` after its replacement on.
-- Two replacements are at least one interval apart. The list therefore never holds more unexpired roots than the grace period divided by the interval, rounded up. Expired roots are removed at each publication. No valid root is ever removed to make room.
+- A new root is **due** as soon as a batch has applied it and at least `checkpointInterval` has passed since the previous checkpoint was due. At most one root becomes due per interval.
+- A root that is due counts as the current checkpoint from that moment on, whether or not anyone sends a message. The next accepted message of the five kinds above writes this down and stores the due time, not its own time. The current checkpoint, its time and all roots that have not expired are then the same as if somebody had sent a message in time. Only the expired roots that are still in the list can differ, because the contract removes them when it publishes a root. Someone who restores a frozen registry needs the exact data, so they must calculate it from the accepted messages and their times, as `RegistryModel` does. Before that, the contract calculates it for each request.
+- The current checkpoint never expires while no newer root is due.
+- A replaced checkpoint is refused from `gracePeriod` after the due time of its replacement on. This also holds if the request is the first message after a long silence.
+- If a batch arrives when the root before it is due but not written down yet, that root becomes a checkpoint first. It then has its own full grace period.
+- Two due times are at least one interval apart. The list therefore never holds more unexpired roots than the grace period divided by the interval, rounded up. Expired roots are removed at each publication. No valid root is ever removed to make room.
 - If a root comes back and is replaced a second time, the later expiry time counts.
 
-**After a key change, the owner should send the message that publishes the new root as soon as it is due.** If the batch with the change was applied less than one interval after the last publication, its root is not published yet. The old root then remains the current checkpoint, and the old key works, until some accepted message arrives. The grace period only starts at that moment.
+The message that only publishes a checkpoint is optional. It has no influence on which roots are valid.
 
 | Time for which an old key works, counted from the batch that applied the change | With the example parameters |
 | --- | --- |
-| Someone publishes the new root as soon as it is due | At most one interval and the grace period, 660 seconds |
+| Usual case, also if nobody sends a message | At most one interval and the grace period, 660 seconds |
 | The message from the registry to the wallet is delayed as well | Up to 600 seconds more, because a wallet accepts a registry check that long |
-| Nobody sends a message | No limit |
 
-In the last case, a thief can be the one who sends the next message. That request publishes the new root, is still forwarded under the old one, and starts a full grace period.
+#### Which root to use
+
+**A payment that was proven under the last published root can be refused if a newer root is due.** In a quiet registry, the root in `checkpoints` can therefore be out of date without any message that announces this. An app must calculate which root to use, from three get-methods:
+
+1. Read `root` from `registryState`, the current root and its time `since` from `checkpoints`, and `checkpointInterval` and `gracePeriod` from `parameters`.
+2. If `root` equals the current root, use it. It has no expiry time yet.
+3. Otherwise the new root is due at `since + checkpointInterval`. From that time on, use `root`. The current root in `checkpoints` is still accepted until `since + checkpointInterval + gracePeriod`, and refused from that second on.
+4. Before that time, use the current root. The same expiry time applies to it.
+
+`isRootAccepted` gives the answer for one root at this moment and follows the same rules, but it does not say how long the answer stays true. If the current root has no expiry time yet, a batch could still be applied right after the check. The payment then has at least one full grace period. Time means the time of the block that contains the registry's transaction, so an app should leave a margin.
 
 ### Fees and value
 
-**The sender pays for all gas and message fees on top of the fee.** After an accepted message, the balance of the registry is exactly the balance before it, plus the fee or minus the reward. Everything else is sent out. The contract ensures this with TON's reserve action, so it holds at any gas price.
+**The sender pays for all gas and message fees on top of the fee.** After an accepted message, the balance of the registry is exactly the balance before it, plus the fee or minus the reward. Everything else is sent out. The contract ensures this with TON's reserve action, and for a batch by returning only what is left of the incoming value. It therefore holds at any gas price.
 
 | Message | Change of the registry's balance | Smallest value to attach |
 | --- | --- | ---: |
@@ -190,7 +234,7 @@ In the last case, a thief can be the one who sends the next message. That reques
 
 The smallest values hold for the example parameters, the gas price of 22 December 2026 and a sender in workchain 0. A sender in the masterchain needs more, because messages there cost more. They include a margin for full lists, and the unused part comes back. `requiredValues` returns the current numbers.
 
-One known exception: if an answer cannot be delivered, its value stays in the registry, and the accepted change still counts. The test for this uses a sender in a workchain that does not exist. No way was found to cause it with a real sender.
+One known exception: if an answer or a reward cannot be delivered, its value stays in the registry, and the accepted change still counts. The tests for this use a workchain that does not exist. No way was found to cause it with a real sender. The receiver of a reward is chosen by the prover, see [Flows](#flows).
 
 ### Rent
 
@@ -198,10 +242,10 @@ The reward is `k * rewardPerEntry`, but never more than the balance above `rentR
 
 | State of the registry | Cells, with code | Rent per year, live price | At the price in the [limits page](https://docs.ton.org/foundations/limits) |
 | --- | ---: | ---: | ---: |
-| Empty queue | 59 | 0.0038 GRAM | 0.029 GRAM |
-| Both lists and the checkpoint list full all year | 48,080 | 3.1 GRAM | 14.6 GRAM |
+| Empty queue | 62 | 0.0040 GRAM | 0.030 GRAM |
+| Both lists and the checkpoint list full all year | 7,083 | 0.46 GRAM | 2.2 GRAM |
 
-The live prices come from [configuration parameter 18](https://toncenter.com/api/v2/getConfigParam?config_id=18), read on 22 December 2026: 135 nanoGRAM per cell and nothing per bit, for 65,536 seconds. A reserve of 5 GRAM pays for more than a thousand years with an empty queue, or for about 19 months with full lists. Prices can change. Filling the queue once brings in at least 360 GRAM after rewards.
+The live prices come from [configuration parameter 18](https://toncenter.com/api/v2/getConfigParam?config_id=18), read on 22 December 2026: 135 nanoGRAM per cell and nothing per bit, for 65,536 seconds. A reserve of 5 GRAM pays for more than a thousand years with an empty queue, or for about 10 years with full lists. Prices can change. Filling the queue once brings in at least 52 GRAM after rewards.
 
 A new registry has no reserve until someone sends it. The deployer should attach it to the deployment.
 
@@ -222,7 +266,9 @@ After a deletion, anyone can register leaves in slots that wallets already use. 
 
 **Restoring a frozen registry.** The full state follows from the parameters and from the messages that the registry accepted, with their times. `RegistryModel` in `scripts/lib/registry-contract.mjs` calculates it. The tests compare the result with the stored data after every message, bit for bit, and one test restores a frozen registry from it. Anyone can do this, and it should happen before the debt reaches 1 GRAM.
 
-**This works only while the lists are short.** The state has to arrive in one message, and TON allows 8,192 cells for a message but 65,536 for an account. In the tests, a registry with 4,000 waiting entries could be restored and one with 4,200 could not. Remembered approvals take the same space as waiting entries, so the limit is about 4,000 for both lists together. A larger registry that freezes stays frozen until its debt deletes it. Reaching that size brings in at least 100 GRAM of fees, which pays the rent for decades at today's price, so it would take a large increase of the rent price.
+**The limits of the two lists make this possible in every state.** The state has to arrive in one message, and TON allows 8,192 cells for a message. The largest state needs 7,085, see [Storage](#storage). One test fills both lists to their limits, freezes the registry, restores it with one message from a contract and then uses it again. The message fee was 0.11 GRAM. A control test with 2,100 entries in each list shows that TON refuses a message that is too large.
+
+**A wallet cannot send a large state in one step.** An external message has at most [65,535 bytes](https://docs.ton.org/foundations/limits), and the largest state has about 153,000. By calculation, a state with up to about 1,400 entries in both lists together fits. For a larger one, somebody has to collect the state in a helper contract with several messages first. The test uses a contract that already holds the state. A tool for these steps has not been built.
 
 ### Exit codes
 
@@ -234,12 +280,12 @@ After a deletion, anyone can register leaves in slots that wallets already use. 
 | 701 | The attached value is too small | All except donations |
 | 702 | The new leaf is empty | Registration, approval |
 | 703 | All slots are taken | Registration |
-| 704 | 12,000 entries are waiting | Registration, approval |
+| 704 | 1,750 entries are waiting | Approval |
 | 705 | The slot has not been assigned | Approval |
 | 706 | The approval has expired | Approval |
 | 707 | The approval expires too far in the future | Approval |
 | 708 | The approval was already used | Approval |
-| 709 | 12,000 approvals are remembered | Approval |
+| 709 | 1,750 approvals are remembered | Approval |
 | 710 | The approval proof does not match | Approval |
 | 711 | Another batch was applied first | Batch |
 | 712 | `k` is 0 or above 2 | Batch |
@@ -247,6 +293,7 @@ After a deletion, anyone can register leaves in slots that wallets already use. 
 | 714 | The batch proof does not match | Batch |
 | 715 | The stored proof system is unknown | Approval, batch |
 | 716 | There is no new root, or the interval has not passed | Publish |
+| 717 | At least 875 entries are waiting. The other places are for approvals | Registration |
 | 65535 | Unknown message | |
 
 Too little value for the gas ends with TON's out-of-gas code (-14 in the sandbox), or the transaction runs no code. If a forward cannot be sent, for example to a workchain that does not exist, the action phase fails with TON's own code and the value returns.
@@ -256,8 +303,8 @@ Too little value for the gas ends with TON's out-of-gas code (-14 in the sandbox
 | Method | Returns, in this order |
 | --- | --- |
 | `registryState` | `formatVersion`, `nextSlot`, `root`, `appliedCount`, `appendedCount`, `appliedChain`, `lastChain`, `usedApprovalCount` |
-| `checkpoints` | Current checkpoint, the time when it was published, and the map of replaced checkpoints with their expiry times. The map can contain expired ones |
-| `isRootAccepted(root)` | Whether a request with this root would be forwarded now |
+| `checkpoints` | The current checkpoint as stored, the time when it was due, and the map of replaced checkpoints with their expiry times. The map can contain expired ones. A newer root can be due already, see [Which root to use](#which-root-to-use) |
+| `isRootAccepted(root)` | Whether a request with this root would be forwarded now. This includes a root that is due but not published |
 | `waitingChainValue(entryNumber)` | The chain value after this entry, or null if it is not waiting |
 | `parameters` | All [parameters](#parameters) in the order of the table, then the approval key hash, the batch key hash and the largest `k` |
 | `requiredValues` | The smallest values for a registration, an approval, a batch and a publication, and for a forward without the message fee of its request |
@@ -278,8 +325,8 @@ In addition, every message in these tests goes through one function, `RegistrySa
 | 3 | A slot is assigned once, and only the contract chooses it | "assigns slots in order", "tree is full" |
 | 4 | An entry that changes an assigned slot needs a proof by the owner of the old leaf for exactly this change, registry and network | "bound to the registry", "wrong time, slot, leaf or proof" |
 | 5 | An approval is accepted at most once, also if its slot returns to the old leaf | "used approval" |
-| 6 | Only a checkpoint is confirmed to a wallet. A root that was never the tree root, or that is not published yet, is refused | "never a checkpoint", "one per interval" |
-| 7 | No sequence of messages makes a valid checkpoint expire early or pushes it out. The current one never expires | "flood of updates", "comes back and is replaced", "one per interval" |
+| 6 | Only a checkpoint is confirmed to a wallet. A root that was never the tree root, or that is not due yet, is refused | "never a checkpoint", "one per interval" |
+| 7 | No sequence of messages makes a valid checkpoint expire early or pushes it out. The current one never expires while no newer root is due | "flood of updates", "comes back and is replaced", "one per interval", "does not expire while", "root that was due" |
 | 8 | New entries never invalidate an approval or a batch proof that is on its way. Only an earlier batch invalidates a batch proof | "do not invalidate", "provers race", "proven ahead" |
 | 9 | No message takes the balance below the rent reserve, or lowers it further if it is already below | "below the rent reserve" |
 | 10 | Rewards never exceed the fees that were paid in, as long as the reward is not above the fees | "never exceed the fees" |
@@ -288,8 +335,11 @@ In addition, every message in these tests goes through one function, `RegistrySa
 | 13 | The stored data is bounded, and the sender who makes it grow pays a fee for it | "limit of waiting entries", "expired checkpoints", "gas bounds cover" |
 | 14 | Donations, bounced messages and unknown messages change no stored data | "only add to the balance", "unknown and malformed" |
 | 15 | No message changes the code or the parameters | By construction. The contract has no such code |
-| 16 | The complete state can be rebuilt from public messages. Above about 4,000 list entries, it is too large to [restore a frozen registry](#freezing-and-deletion) | "public data restores it", and every other test |
+| 16 | The complete state can be rebuilt from public messages, and the largest possible state fits into the message that [restores a frozen registry](#freezing-and-deletion) | "public data restores it", "at their limits can be restored", "without the limits", and every other test |
 | 17 | Every public input is below 2^253 and therefore below the scalar order of BLS12-381 | By construction. See also the circuit tests |
+| 18 | A replaced checkpoint is refused from the grace period after the due time of its replacement on, whether or not anyone sent a message | "quiet registry", "does not extend its grace period", "no difference to the accepted roots", "only skips entries", "client can compute" |
+| 19 | Registrations alone can never make the registry refuse an approval | "reserved for policy changes" |
+| 20 | The reward goes only to the receiver that the proof names, whoever sends it. The sender gets only the unused value | "copied batch proof", "cannot be delivered stays", "answer of a batch cannot be delivered". In `tests/registry-circuits.test.mjs`: "every byte of the receiver", "does not verify for another" |
 
 ### Measured gas
 
@@ -297,21 +347,21 @@ These numbers come from the local sandbox with the versions in [prototype.md](pr
 
 | Case | Gas in the registry |
 | --- | ---: |
-| Registration | 9,493 |
-| Approval | 112,809 |
-| Batch with one entry | 110,131 |
-| Batch with two entries | 112,025 |
-| Batch that lost a race | 2,987 |
-| Publish a checkpoint | 8,347 |
-| Forward | 6,034 |
-| Forward that also publishes a checkpoint | 9,193 |
-| Forward that also removes 12 expired checkpoints | 28,736 |
-| Registration with both lists full | 14,793 |
-| Approval with both lists full, which also forgets two old approvals | 134,428 |
-| Registration with both lists full, which also removes 12 expired checkpoints | 36,079 |
-| Approval with both lists full, which also forgets two old approvals and removes 12 expired checkpoints | 156,314 |
-| Batch with both lists full, which also removes 12 expired checkpoints | 148,383 |
-| Publication that also removes 12 expired checkpoints | 27,890 |
+| Registration | 9,483 |
+| Approval | 112,824 |
+| Batch with one entry | 111,791 |
+| Batch with two entries | 114,541 |
+| Batch that lost a race | 3,141 |
+| Publish a checkpoint | 9,058 |
+| Forward | 6,024 |
+| Forward that also publishes a checkpoint | 9,776 |
+| Forward that also removes 12 expired checkpoints | 29,319 |
+| Last registration below its limit, with 1,749 remembered approvals | 14,183 |
+| Approval with both lists full, which also forgets two old approvals | 130,068 |
+| The same registration, which also removes 12 expired checkpoints | 36,662 |
+| Approval with both lists full, which also forgets two old approvals and removes 12 expired checkpoints | 152,547 |
+| Batch with both lists full, which also publishes two checkpoints and removes 12 expired ones | 150,010 |
+| Publication that also removes 12 expired checkpoints | 28,601 |
 
 A path A payment with the real registry costs the wallet 0.0093 GRAM on top of the amount that it sends. This includes the `forwardFee` of 0.0005 GRAM.
 
@@ -323,18 +373,20 @@ A path A payment with the real registry costs the wallet 0.0093 GRAM on top of t
 | "An old approval does not match again later" | The contract remembers used approvals until they expire, and limits how far away the expiry time may be | The statement is only true if a leaf is never used twice in a slot. See [Replayed approvals](#replayed-approvals) |
 | Constant size of the queue in storage | One chain value for each waiting entry | A batch proof must stay valid when new entries arrive |
 | A flat fee that covers gas | The fee is flat, and the sender pays the gas on top | A fee fixed at deployment could become too small if the gas price rises |
+| Receiver of the reward | The batch proof names it | Otherwise anyone could copy a proof and take the reward |
 | Size of the checkpoint list | The list has no fixed size, but its rules bound it | A fixed size would need a decision about which root to remove |
 
 ### Known gaps
 
 - **Only two entries fit into one batch**, see [Batch size](#batch-size). The queue is public, so provers can prove many batches ahead and in parallel. How fast a real queue drains was not measured.
-- **An attacker can still delay key changes.** Registrations and key changes share the 12,000 places in the queue. When it is full, the registry refuses both until batches make room. Payments continue. With the example parameters there are two ways to fill it:
-  - **With registrations.** They need no proof. 12,000 of them cost about 1,200 GRAM.
-  - **With approvals.** They cost 600 GRAM in fees and about 90 GRAM of gas, and need 12,000 proofs, which take about 2 hours on the laptop used here. They also fill the list of used approvals. This blocks key changes for up to one hour, even if the queue is empty again.
-- **A key change can wait for a long time in a full queue.** 12,000 entries need 6,000 batches in order. At about 1 second for each proof, one laptop needs about 100 minutes, and the old key works during that time and the time described in [Checkpoints](#checkpoints). An attacker can also fill the places that each batch frees, for about 0.2 GRAM per batch. These times are calculated from the proving times below. They were not measured.
-- **An old key works longer in a quiet registry.** Without a message that publishes the new root, there is no limit. See [Checkpoints](#checkpoints).
-- **A frozen registry with more than about 4,000 list entries cannot be restored.** See [Freezing and deletion](#freezing-and-deletion).
-- **Anyone can copy a batch proof and take the reward.** The proof does not name the prover who made it. Someone who sees the message before it is processed can send the same proof first. The queue still moves on, but honest provers earn less. A fix would add the receiver of the reward to the public input of the batch circuit.
+- **An attacker can still delay key changes, but has to pay for it.** Payments continue during such an attack. The costs are estimates: the fees of the example parameters, and the measured gas at the price of 22 December 2026. No attack was simulated.
+  - **Registrations alone cannot do it.** 875 of them cost about 88 GRAM. Then the registry refuses further registrations until batches make room, but it still accepts approvals.
+  - **Approvals can.** 1,750 of them reach the limit of waiting entries and the limit of remembered approvals. They cost about 88 GRAM in fees and about 14 GRAM of gas, and need 1,750 proofs, which take about 18 minutes on the laptop used here. The list of remembered approvals then blocks key changes for up to one hour (`maxApprovalLifetime`), even if the queue is empty again. An attacker who repeats this pays about 100 GRAM per hour. There is no limit on how often they can repeat it.
+  - **A mix costs more.** 875 registrations and 875 approvals fill the queue for about 139 GRAM, until batches make room.
+- **The limits also apply without an attack.** The registry remembers at most 1,750 approvals at a time. If all of them have the longest lifetime of one hour, it accepts at most 1,750 key changes per hour. An app should choose an expiry time that is as short as is practical.
+- **An accepted key change can wait behind paid entries.** At most 1,749 entries are in front of it, and later entries cannot overtake it. With a full queue this takes 875 batches in order. At about 1 second for each proof, one laptop needs about 15 minutes. Behind 875 registrations it takes about 7 minutes. The old key works during that time and the time described in [Checkpoints](#checkpoints). These times are estimates from the proving times below. They were not measured.
+- **An app can use an outdated root.** A payment is refused if its root was replaced too long ago, even if no message has announced the new root. See [Which root to use](#which-root-to-use).
+- **Restoring a large frozen registry needs a helper contract** that nobody has built yet. See [Freezing and deletion](#freezing-and-deletion).
 - **A small batch beats a large one.** A prover who submits one entry first makes a proof for two entries useless.
 - **An approval can be used up too early.** Anyone can send an approval as soon as it is public. If an owner publishes "B to C" before "A to B" is in the queue, a stranger can send the second one first. It is skipped and cannot be used again. The owner then needs a new approval with another expiry time. Apps should publish one change at a time.
 - **The first change wins.** A thief who has the old secrets can change the policy before the owner does.
@@ -393,9 +445,10 @@ Each circuit has one public input, which the contract computes again from values
 | Circuit | SHA-256 input, before the cut to 253 bits | Length |
 | --- | --- | ---: |
 | Approval | `tag("paa.approve.v0")` \|\| `oldLeaf` \|\| `changeHash` | 80 bytes |
-| Batch | `tag("paa.batch.v0")` \|\| `oldRoot` \|\| `newRoot` \|\| `chainBefore` \|\| `chainAfter` \|\| `k` as 4 bytes | 148 bytes |
+| Batch | `tag("paa.batch.v0")` \|\| `oldRoot` \|\| `newRoot` \|\| `chainBefore` \|\| `chainAfter` \|\| `k` as 4 bytes \|\| `receiver` | 181 bytes |
 
-- The batch input has 1,184 bits and does not fit into one cell. A contract can hash two builders together with the TVM instruction `HASHEXT_SHA256`, as `contracts/registry.tolk` does.
+- `receiver` is the address that gets the reward, as 33 bytes: the workchain as a signed 8-bit number, then the 32 bytes of the account id. The masterchain is `ff`. SHA-256 processes the 181 bytes as three blocks, which hold at most 183 bytes. The receiver therefore needs no additional block.
+- The batch input has 1,448 bits and does not fit into one cell. A contract can hash two builders together with the TVM instruction `HASHEXT_SHA256`, as `contracts/registry.tolk` does.
 - `k` is the number of queue entries that the batch processes, including those that it skips.
 - A root is accepted only in its encoding below the field modulus. The batch circuit produces no other encoding.
 
@@ -413,8 +466,8 @@ These use the dummy values of [prototype.md](prototype.md#test-vectors), where `
 
 - **Approval:** A becomes A'. The global id is -3, the registry address is workchain 0 with the account id `count(0x01)`, the expiry time is 1800000000 and the proof-system id is 0.
 - **Chain from an empty queue:** the first entry registers leaf A in slot 0.
-- **Batch 1:** the tree contains A, B and C, `chainBefore` is `count(0x91)` and `k` is 2. Entry 1 changes A to A'. Entry 2 changes B to B'.
-- **Batch 2:** the same, but entry 2 names C as the old leaf of slot `0xa5c37`. It is skipped. `oldRoot`, `chainBefore` and entry 1 are those of batch 1.
+- **Batch 1:** the tree contains A, B and C, `chainBefore` is `count(0x91)` and `k` is 2. The receiver of the reward is workchain 0 with the account id `count(0xb1)`. Entry 1 changes A to A'. Entry 2 changes B to B'.
+- **Batch 2:** the same, but entry 2 names C as the old leaf of slot `0xa5c37`. It is skipped. `oldRoot`, `chainBefore`, the receiver and entry 1 are those of batch 1.
 
 ```
 empty root              6078609225a66aa6ca1a6ca668c226183cc1c310c5062b6a81e0f529398f2d29
@@ -437,12 +490,12 @@ newRoot                 70ef1e99b42dbf250644c71cc760296cee83a5a11f409fff4cd6d00b
 chainBefore             9192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0
 chain after entry 1     a8e02353a9fac35af504b538b310e4f0123beb3e6d9330fa5fa915abf2fa5c17
 chainAfter              7e50336e5033e37ae62f97362307da71f8fcb7d1a6155d4b0e0786415d87bab9
-batch pubHash           0ae1c14fc0ddaa1a4c8133c915df13cc28fc736f3876e996e38ffb02f1f41d91
+batch pubHash           157c0f84a9292f7060192a7f9ed70a2bcbf92b8575d90fea4e730826ca1920f8
 
 Batch 2, second entry skipped
 newRoot                 70fd23468de64c97f87ec4b75f8b026e5130e8cfb4a8fd8182543d62f227ef72
 chainAfter              270f53ae4f75466c589bfc4ccd4c6bf9987d68b997d1a48c12df2c749e019e36
-batch pubHash           1ada13f644cfc712bee4fbe850f7bb79f34a6621ae07dad154abe86d867ae828
+batch pubHash           18ea3290e1ab571cd07ab0acc37929f853ec8c5b9e958fca2a29443465393f16
 ```
 
 `npm run test:registry` fails if this listing is out of date. The test also lets TVM compute the hashes for the approval and for batch 1. All values except the roots were computed once more with a separate Python script. The roots come from the reference implementation and are checked against the circuit only.
@@ -452,7 +505,7 @@ batch pubHash           1ada13f644cfc712bee4fbe850f7bb79f34a6621ae07dad154abe86d
 | Circuit | File | Constraints | SHA-256 blocks |
 | --- | --- | ---: | ---: |
 | `approval` | `circuits/approval.circom` | 148,751 | 5 |
-| `batch_d20_n2` (depth 20, at most 2 entries) | `circuits/batch.circom` | 232,176 | 7 |
+| `batch_d20_n2` (depth 20, at most 2 entries) | `circuits/batch.circom` | 232,932 | 7 |
 
 Both fit the 2^18 setup that the spending circuit uses, whose limit is 262,144.
 
@@ -470,7 +523,9 @@ It proves this statement: "I know the policy salt and the signing secret behind 
 
 ### Batch circuit
 
-It proves this statement: "Applying the `k` queue entries between `chainBefore` and `chainAfter`, in order, moves the tree from `oldRoot` to `newRoot`." Nothing in it is secret, so anyone can create this proof from public data.
+It proves this statement: "Applying the `k` queue entries between `chainBefore` and `chainAfter`, in order, moves the tree from `oldRoot` to `newRoot`, and `receiver` gets the reward." Nothing in it is secret, so anyone can create this proof from public data.
+
+The receiver has no influence on the tree. The circuit only checks that its 264 values are bits and hashes them into the public input. A proof for one receiver is therefore not valid for another one.
 
 For each entry, the prover supplies the leaf that is stored in the slot, and the Merkle path. The circuit then checks the following:
 
@@ -488,6 +543,7 @@ For each entry, the prover supplies the leaf that is stored in the slot, and the
 The circuits do not check these points, so [the contract](#contract) does:
 
 - Take `oldRoot` and `chainBefore` from its own state, and `chainAfter` from its record of the chain value `k` entries later. A `chainAfter` from the message would let a prover invent entries. With such a record, new entries at the end of the queue do not invalidate a proof that is being created.
+- Take the receiver of the reward from the message, use it for the public input, and pay the reward to this address only.
 - Compute `changeHash` from its own address, the network's global id and its own proof-system id, and check the expiry time.
 - Assign each slot at most once. The circuit only checks that a slot is empty.
 - Refuse an empty new leaf and a slot number of 2^20 or more. Neither would harm other users, but the sender would pay for a useless entry. The contract is stricter and refuses every slot that it has not assigned.
@@ -506,11 +562,11 @@ The argument that a used approval never matches again is therefore only true if 
 ### What the tests cover
 
 - Valid witnesses agree with the reference implementation, for applied and skipped entries, neighbouring slots, repeated changes of one slot, registrations and the empty tree.
-- Wrong secrets, a change of any field in the change hash, false public values, another order of entries, wrong siblings, values that are not bits and a `k` outside the range are rejected. Each test names the constraint that must fail.
+- Wrong secrets, a change of any field in the change hash, false public values, another order of entries, wrong siblings, another receiver of the reward, values that are not bits and a `k` outside the range are rejected. Each test names the constraint that must fail.
 - Cheating provers are simulated with a changed witness generator and unchanged constraints. They try to skip a matching entry, to apply one that does not match, to claim that different leaves are equal, to use other siblings for the new root, and to add an entry after the first `k` to the chain.
 - Each value in a valid witness is changed, one at a time, and a constraint must fail. The only exception is the helper value inside circomlib's `IsZero` when its input is zero. It has no effect on the result.
 - A program follows the constraints of each circuit, before the compiler simplifies them, and checks that the private inputs determine every other signal, including the public input. This finds a forgotten constraint that the previous test misses, for example `<--` instead of `<==`. The exception is the same helper value.
-- Real proofs of all three circuits are checked on TVM by three verifiers in one contract. Each verifier accepts its own proof and rejects the other two.
+- Real proofs of all three circuits are checked on TVM by three verifiers in one contract. Each verifier accepts its own proof and rejects the other two. A real batch proof for one receiver does not verify for another.
 
 None of this proves that the circuits are sound.
 
@@ -526,16 +582,16 @@ The export adds a prefix to every top-level name of the first two files, because
 
 ### Batch size
 
-Each entry costs 70,770 constraints. The rest of the circuit costs 90,636, mostly for the three SHA-256 blocks of the public input. Of the cost of one entry, about 59,000 constraints are for the two SHA-256 blocks of its chain value and about 10,000 for the two Merkle paths. The hash chain is therefore what limits the batch size, not the tree.
+Each entry costs 70,770 constraints. The rest of the circuit costs 91,392, mostly for the three SHA-256 blocks of the public input. Of the cost of one entry, about 59,000 constraints are for the two SHA-256 blocks of its chain value and about 10,000 for the two Merkle paths. The hash chain is therefore what limits the batch size, not the tree.
 
 | N | Constraints | Setup needed | Status |
 | ---: | ---: | ---: | --- |
-| 1 | 161,406 | 2^18 | Compiled only |
-| **2** | **232,176** | **2^18** | **Chosen, proven** |
-| 3 | 302,946 | 2^19 | Compiled only |
-| 4 | 373,716 | 2^19 | Compiled only |
-| 16 | 1,222,956 | 2^21 | Compiled only |
-| 64 | 4,619,916 | 2^23 | Calculated from the numbers above |
+| 1 | 162,162 | 2^18 | Compiled only |
+| **2** | **232,932** | **2^18** | **Chosen, proven** |
+| 3 | 303,702 | 2^19 | Compiled only |
+| 4 | 374,472 | 2^19 | Compiled only |
+| 16 | 1,223,712 | 2^21 | Compiled only |
+| 64 | 4,620,672 | 2^23 | Calculated from the numbers above |
 
 The compiled sizes other than 2 were single runs, and no test covers them. To repeat one, for example N = 16, save these lines as `build/batch_d20_n16.circom`:
 
@@ -567,7 +623,9 @@ Machine and tools are those of [prototype.md](prototype.md#measurements). Times 
 | Circuit | Witness (WebAssembly) | Proof, snarkjs | Proof, rapidsnark | Setup for this circuit | Proving key |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `approval` | 0.31 s | 2.44 s | 0.31 s | 74 s | 123 MB |
-| `batch_d20_n2` | 0.48 s | 5.43 s | 0.51 s | 96 s | 178 MB |
+| `batch_d20_n2` | 0.48 s | 5.43 s | 0.51 s | 85 s | 178 MB |
+
+The witness and proof times of `batch_d20_n2` were measured before the receiver of the reward was added, with 232,176 instead of 232,932 constraints. A later run on a busy machine gave no comparable numbers. The setup time is that of the current circuit.
 
 ### Not measured
 

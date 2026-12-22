@@ -4,7 +4,8 @@ pragma circom 2.1.9;
 //
 // Proves: "applying the next k entries of the registry's queue, in order, moves
 // the policy tree from oldRoot to newRoot." An entry whose old leaf is not the
-// one stored in its slot is skipped. Nothing here is secret.
+// one stored in its slot is skipped. Nothing here is secret. The proof also names
+// who gets the reward, so a copy of it pays the same receiver.
 // Byte layouts are specified in docs/registry.md.
 
 include "bitify.circom";
@@ -101,8 +102,12 @@ template Batch(DEPTH, N) {
     signal input newLeaf[N][256];
     signal input currentLeaf[N][2];
     signal input siblings[N][DEPTH];
+    // Workchain (8 bits) and account id (256 bits). It has no meaning here: only
+    // pubHash depends on it, and the registry takes the receiver from the message.
+    signal input receiver[264];
 
     AssertBits(256)(chainBefore);
+    AssertBits(264)(receiver);
 
     // 1 <= k <= N. LessThan needs both numbers below 2^8, hence kBits first.
     signal kBits[8] <== Num2Bits(8)(k);
@@ -149,10 +154,12 @@ template Batch(DEPTH, N) {
         );
     }
 
-    // pubHash = SHA-256(tag || oldRoot || newRoot || chainBefore || chainAfter || uint32(k)) mod 2^253
+    // pubHash = SHA-256(tag || oldRoot || newRoot || chainBefore || chainAfter
+    //                   || uint32(k) || receiver) mod 2^253
+    // The 181 bytes still fit into three SHA-256 blocks, which hold at most 183.
     signal oldRootBits[256] <== FieldToBits256()(root[0]);
     signal newRootBits[256] <== FieldToBits256()(root[N]);
-    component pub = TaggedSha256(TAG_BATCH(), 4 * 256 + 32);
+    component pub = TaggedSha256(TAG_BATCH(), 4 * 256 + 32 + 264);
     for (var i = 0; i < 256; i++) {
         pub.in[i] <== oldRootBits[i];
         pub.in[256 + i] <== newRootBits[i];
@@ -165,6 +172,9 @@ template Batch(DEPTH, N) {
         } else {
             pub.in[1024 + 31 - i] <== 0;
         }
+    }
+    for (var i = 0; i < 264; i++) {
+        pub.in[1056 + i] <== receiver[i];
     }
     var packed = 0;
     for (var i = 3; i < 256; i++) {

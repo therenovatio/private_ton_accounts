@@ -15,11 +15,15 @@ const MASK_253 = (1 << 253) - 1
 const SLOT_COUNT = 1 << 20
 const MAX_BATCH = 2
 
-// TON allows 65,536 cells for one account. A map with n values takes 2n - 1
-// cells, so these two limits together stay below 48,000. Without them, a flood
-// could make the registry too large to accept any message that adds data.
-const MAX_WAITING_ENTRIES = 12000
-const MAX_REMEMBERED_APPROVALS = 12000
+// A frozen registry can only be restored by one message that carries its whole
+// state, and TON allows 8,192 cells for a message. A map with n values takes up
+// to 2n - 1 cells, so these two limits keep the largest possible state near 7,100
+// cells. docs/registry.md has the exact count.
+const MAX_WAITING_ENTRIES = 1750
+const MAX_REMEMBERED_APPROVALS = 1750
+// A registration is refused if this many entries of any kind wait. The places
+// above it are for approvals, so that registrations cannot block key changes.
+const MAX_WAITING_FOR_REGISTRATION = 875
 
 // Upper bounds for the gas of one message, used to refuse a message that brings
 // too little value. The attached value pays for the real gas in every case. They
@@ -48,6 +52,7 @@ enum RegistryError {
     InvalidBatchProof = 714
     UnsupportedProofSystem = 715
     NothingToPublish = 716
+    RegistrationsFull = 717
     UnknownMessage = 0xFFFF
 }
 
@@ -57,8 +62,8 @@ struct RegistryStorage {
     formatVersion: uint8
     nextSlot: uint32
     root: uint256             // the policy tree after `queue.appliedCount` entries
-    checkpointRoot: uint256   // the current checkpoint, which never expires
-    checkpointTime: uint32    // when it became the current one
+    checkpointRoot: uint256   // the current checkpoint, valid until a newer root is due
+    checkpointTime: uint32    // when it was due to become the current one
     replacedCheckpoints: map<uint256, uint32> // root -> refused from this time on
     queue: Cell<Queue>
     params: Cell<RegistryParams>
@@ -129,6 +134,7 @@ struct (0x50414142) ApplyBatch {
     appliedCount: uint64 // the registry's value when the proof was made
     k: uint8
     newRoot: uint256
+    rewardReceiver: address // the proof is only valid for this one
     proof: Cell<Proof>
 }
 
@@ -141,10 +147,15 @@ struct (0x50414148) EntryQueued {
     slotIndex: uint32
 }
 
-// Registry -> sender of ApplyBatch, with the reward and the unused value.
+// Registry -> sender of ApplyBatch, with the unused value.
 struct (0x50414149) BatchApplied {
     appliedCount: uint64
     reward: coins
+}
+
+// Registry -> receiver of the reward, with the reward.
+struct (0x5041414b) BatchReward {
+    appliedCount: uint64
 }
 
 // Registry -> sender of PublishCheckpoint, with the unused value.

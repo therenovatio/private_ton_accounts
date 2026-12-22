@@ -61,11 +61,13 @@ get fun chainNext(chain: uint256, slotIndex: int, oldLeaf: uint256, newLeaf: uin
     return preimage.endCell().beginParse().bitsHash();
 }
 
-// 1184 bits do not fit in one cell, so two builders are hashed together.
-get fun batchPubHash(oldRoot: uint256, newRoot: uint256, chainBefore: uint256, chainAfter: uint256, k: int): uint256 {
+// 1448 bits do not fit in one cell, so two builders are hashed together.
+get fun batchPubHash(oldRoot: uint256, newRoot: uint256, chainBefore: uint256, chainAfter: uint256, k: int, receiver: address): uint256 {
+    val (workchain, accountId) = receiver.getWorkchainAndHash();
     return sha256Of2(
         beginCell().storeUint(TAG_BATCH, 128).storeUint(oldRoot, 256).storeUint(newRoot, 256),
         beginCell().storeUint(chainBefore, 256).storeUint(chainAfter, 256).storeUint(k, 32)
+            .storeInt(workchain, 8).storeUint(accountId, 256)
     ) & MASK_253;
 }
 

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cpSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { beginCell, Cell, contractAddress, toNano } from '@ton/core';
+import { Address, beginCell, Cell, contractAddress, toNano } from '@ton/core';
 import { Blockchain } from '@ton/sandbox';
 import { readR1cs } from 'r1csfile';
 import * as snarkjs from 'snarkjs';
@@ -177,6 +177,24 @@ test('batch: rejects a false public value', async () => {
   await rejectsAt(batchWitness({ ...swapped.input, pubHash: claim(swapped, { chainAfter: b.chainAfter }) }), WRONG_BATCH);
 });
 
+test('batch: a proof is bound to every byte of the receiver of the reward', async () => {
+  const b = batch();
+  const { workChain, hash } = d.receiver;
+  const others = [
+    new Address(-1, hash), new Address(1, hash), new Address(-128, hash),
+    ...Array.from({ length: 32 }, (_, i) => new Address(workChain, hash.map((byte, j) => (i === j ? byte ^ 1 : byte)))),
+  ];
+  for (const receiver of others) {
+    // The witness of one receiver with the public value of the other, both ways.
+    await rejectsAt(batchWitness({ ...b.input, pubHash: claim(b, { receiver }) }), WRONG_BATCH);
+    await rejectsAt(batchWitness({ ...b.input, receiver: batch({ receiver }).input.receiver }), WRONG_BATCH);
+  }
+  // The circuit has no opinion about the address itself.
+  for (const receiver of [others[0], new Address(0, Buffer.alloc(32)), new Address(-1, Buffer.alloc(32, 0xff))]) {
+    await acceptsBatch(batch({ receiver }));
+  }
+});
+
 test('batch: rejects another slot, old leaf or new leaf than the one in the queue', async () => {
   const b = batch();
   for (const e of [0, 1]) {
@@ -244,6 +262,9 @@ test('batch: rejects values that are not bits, and a slot with more than 32 bits
       const value = b.input[field].with(e, b.input[field][e].with(7, 2));
       await rejectsAt(batchWitness({ ...b.input, [field]: value }), [NOT_A_BIT, `Batch: AssertBits(256)(${field}[e]);`]);
     }
+  }
+  for (const i of [0, 7, 8, 263]) {
+    await rejectsAt(batchWitness({ ...b.input, receiver: b.input.receiver.with(i, 2) }), [NOT_A_BIT, 'Batch: AssertBits(264)(receiver);']);
   }
   const slotIndex = b.input.slotIndex.with(0, 2 ** 32 + d.alice.slotIndex);
   await rejectsAt(batchWitness({ ...b.input, slotIndex }), ['Num2Bits: lc1 === in;', 'Batch: slotBits[e] <== Num2Bits(32)(slotIndex[e]);']);
@@ -434,7 +455,9 @@ test('real proofs verify off-chain and on TVM, next to the spend verifier', asyn
     assert.equal(await int('approvalPubHash', a.oldLeaf, change), pubHashes[APPROVAL]);
     const [e] = d.entries;
     assert.equal(await int('chainNext', d.chain, e.slotIndex, e.oldLeaf, e.newLeaf), toBigInt(chainNext(d.chain, e)));
-    assert.equal(await int('batchPubHash', b.oldRoot, b.newRoot, b.chainBefore, b.chainAfter, b.k), b.pubHash);
+    assert.equal(await int('batchPubHash', b.oldRoot, b.newRoot, b.chainBefore, b.chainAfter, b.k, b.receiver), b.pubHash);
+    const receiver = new Address(-1, d.receiver.hash); // a negative workchain has the same form everywhere
+    assert.equal(await int('batchPubHash', b.oldRoot, b.newRoot, b.chainBefore, b.chainAfter, b.k, receiver), batchPubHash({ ...b, receiver }));
   });
 
   await t.test('each verifier accepts its own proof and no other', async () => {
@@ -448,6 +471,19 @@ test('real proofs verify off-chain and on TVM, next to the spend verifier', asyn
       assert.equal((await get(method, proofs[name], pubHashes[name] ^ 1n)).stackReader.readBoolean(), false);
     }
   });
+});
+
+test('a real batch proof for one receiver does not verify for another', async () => {
+  await ensureSetup(BATCH);
+  const b = batch();
+  await batchWitness(b.input);
+  prove(BATCH);
+  const { vkey, proof, publicSignals } = files(BATCH);
+  assert.deepEqual(readJson(publicSignals), [b.pubHash.toString()]);
+  const verifies = (receiver) => snarkjs.groth16.verify(readJson(vkey), [claim(b, { receiver })], readJson(proof));
+  assert.equal(await verifies(d.receiver), true);
+  assert.equal(await verifies(new Address(0, d.alice.leaf)), false);
+  assert.equal(await verifies(new Address(-1, d.receiver.hash)), false);
 });
 
 test('keys that belong to other constraints than those of the circuit are not used', async () => {

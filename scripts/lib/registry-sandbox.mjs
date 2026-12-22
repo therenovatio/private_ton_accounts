@@ -145,11 +145,22 @@ export class RegistrySandbox {
       [OP_REGISTRY.applyBatch]: -(reward < spendable ? reward : spendable),
       [OP_REGISTRY.publish]: 0n,
     }[op] ?? forwardFee;
-    assert.equal(sent.length, 1, 'one outgoing message');
     assert.equal(delta, expected, 'the balance changes by exactly the fee or the reward');
-    assert.equal(sent[0].info.bounce, false);
-    // Whatever the sender does not get back was spent on gas and forwarding.
-    assert.equal(arrived - expected - gasFees, sent[0].info.value.coins + actionPhase.totalFwdFees);
+    for (const { info } of sent) assert.equal(info.bounce, false);
+    const [first, payout] = sent;
+    assert.equal(sent.length, expected < 0n ? 2 : 1, 'a second message only for a reward');
+    // Whatever the sender does not get back was spent on gas and forwarding. The
+    // reward goes to the receiver that the message names, less its own message fee.
+    let fees = actionPhase.totalFwdFees;
+    if (payout) {
+      const { value: paidOut, dest } = payout.info;
+      result.payout = payout;
+      assert.ok(dest.equals(body.beginParse().skip(32 + 64 + 8 + 256).loadAddress()));
+      const payoutFee = -expected - paidOut.coins;
+      assert.ok(payoutFee > 0n && payoutFee < toNano('0.02'));
+      fees -= payoutFee;
+    }
+    assert.equal(arrived - (expected > 0n ? expected : 0n) - gasFees, first.info.value.coins + fees);
     return result;
   }
 
@@ -166,9 +177,10 @@ export class RegistrySandbox {
     return approveChange({ ...change, ...claim }, proof);
   }
 
-  // A real batch proof for the next `k` waiting entries, as a message.
-  async batch(k, claim = {}) {
-    const b = this.model.nextBatch(k);
+  // A real batch proof for the next `k` waiting entries, as a message. `claim`
+  // overrides what the message says about the proof.
+  async batch(k, { claim = {}, receiver = this.user.address } = {}) {
+    const b = this.model.nextBatch(k, receiver);
     return applyBatch({ ...b, ...claim }, await proofCell(REGISTRY_CIRCUIT_NAMES.batch, b.input, prover));
   }
 

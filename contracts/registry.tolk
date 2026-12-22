@@ -41,8 +41,8 @@ fun sha256Of6(a: slice, b: slice, c: slice, d: slice, e: slice, f: slice): uint2
 //
 // The registry never accepts gas from its own balance. After each successful
 // message its balance is exactly the balance before the message, plus the fee or
-// minus the reward. Everything else leaves with the outgoing message, so the
-// sender pays for gas and forwarding at any gas price.
+// minus the reward. Everything else returns to the sender or goes to the wallet,
+// so the sender pays for gas and forwarding at any gas price.
 
 struct Incoming {
     sender: address
@@ -82,16 +82,13 @@ fun Incoming.answer<T>(self, newBalance: coins, body: T) {
 
 // ------------------------------------------------------------ checkpoints
 
-// Makes the tree root the current checkpoint if the interval has passed. A
-// replaced checkpoint stays valid for the grace period. Two replacements are at
-// least one interval apart, and expired roots are dropped here, so the map never
-// holds more than gracePeriod / checkpointInterval roots, rounded up. No valid
-// root is ever dropped to make room.
-fun RegistryStorage.publishCheckpoint(mutate self, params: RegistryParams): bool {
+// Makes the tree root the current checkpoint. The old one was due to be replaced
+// at `dueTime`, which may be long ago, and its grace period runs from then. Due
+// times are at least one interval apart, and expired roots are dropped here, so
+// the map never holds more than gracePeriod / checkpointInterval roots, rounded
+// up. No valid root is ever dropped to make room.
+fun RegistryStorage.replaceCheckpoint(mutate self, params: RegistryParams, dueTime: uint32) {
     val now = blockchain.now();
-    if (self.root == self.checkpointRoot || now < self.checkpointTime + params.checkpointInterval) {
-        return false;
-    }
     var replaced = self.replacedCheckpoints.findFirst();
     while (replaced.isFound) {
         if (replaced.loadValue() <= now) {
@@ -100,10 +97,39 @@ fun RegistryStorage.publishCheckpoint(mutate self, params: RegistryParams): bool
         replaced = self.replacedCheckpoints.findKeyGreater(replaced.getKey());
     }
     // A root that comes back and is replaced again gets the later time.
-    self.replacedCheckpoints.set(self.checkpointRoot, now + params.gracePeriod);
+    val refusedFrom = dueTime + params.gracePeriod;
+    if (refusedFrom > now) {
+        self.replacedCheckpoints.set(self.checkpointRoot, refusedFrom);
+    }
     self.checkpointRoot = self.root;
-    self.checkpointTime = now;
+    self.checkpointTime = dueTime;
+}
+
+// Publishes the tree root if that is due. Only a batch changes the root, and it
+// publishes the new one itself if the interval is already over. A root that is
+// not published yet was therefore applied before the interval ended, and it was
+// due exactly at that end. The current checkpoint, its time and all roots that
+// have not expired are the same as if somebody had sent a message at that moment,
+// so nobody gains anything by staying silent. Only expired roots that are still
+// in the map can differ, because they are dropped when a root is published.
+fun RegistryStorage.publishDueCheckpoint(mutate self, params: RegistryParams): bool {
+    val dueTime = self.checkpointTime + params.checkpointInterval;
+    if (self.root == self.checkpointRoot || blockchain.now() < dueTime) {
+        return false;
+    }
+    self.replaceCheckpoint(params, dueTime);
     return true;
+}
+
+// Sets the root after a batch. The root before it may have been due, and wallets
+// may already use it, so it becomes a checkpoint first.
+fun RegistryStorage.moveRoot(mutate self, params: RegistryParams, newRoot: uint256) {
+    self.publishDueCheckpoint(params);
+    self.root = newRoot;
+    val now = blockchain.now();
+    if (newRoot != self.checkpointRoot && now >= self.checkpointTime + params.checkpointInterval) {
+        self.replaceCheckpoint(params, now);
+    }
 }
 
 fun RegistryStorage.isCheckpoint(self, root: uint256): bool {
@@ -126,8 +152,12 @@ fun chainNext(chain: uint256, slotIndex: uint32, oldLeaf: uint256, newLeaf: uint
     return preimage.endCell().beginParse().bitsHash();
 }
 
+fun Queue.waitingCount(self): int {
+    return self.appendedCount - self.appliedCount;
+}
+
+// The caller must have checked the limit for its kind of entry.
 fun Queue.append(mutate self, slotIndex: uint32, oldLeaf: uint256, newLeaf: uint256) {
-    assert (self.appendedCount - self.appliedCount < MAX_WAITING_ENTRIES) throw RegistryError.QueueFull;
     self.lastChain = chainNext(self.lastChain, slotIndex, oldLeaf, newLeaf);
     self.appendedCount += 1;
     self.waiting.set(self.appendedCount, self.lastChain);
@@ -158,7 +188,7 @@ fun handleAttestRequest(in: Incoming, msg: AttestRequest) {
     val params = storage.params.load();
     // The forward is about as large as the request, so it costs about the same.
     in.requireValue(params.forwardFee + in.messageFee, GAS_ATTEST);
-    if (storage.publishCheckpoint(params)) {
+    if (storage.publishDueCheckpoint(params)) {
         storage.save();
     }
     assert (storage.isCheckpoint(msg.root)) throw RegistryError.RootNotAccepted;
@@ -190,10 +220,12 @@ fun handleRegisterLeaf(in: Incoming, msg: RegisterLeaf) {
     assert (slotIndex < SLOT_COUNT) throw RegistryError.TreeFull;
 
     var queue = storage.queue.load();
+    // The other places are for approvals, so registrations cannot block them.
+    assert (queue.waitingCount() < MAX_WAITING_FOR_REGISTRATION) throw RegistryError.RegistrationsFull;
     queue.append(slotIndex, 0, msg.leaf);
     storage.nextSlot += 1;
     storage.queue = queue.toCell();
-    storage.publishCheckpoint(params);
+    storage.publishDueCheckpoint(params);
     storage.save();
     in.answer(in.balanceBefore() + params.registrationFee, EntryQueued {
         entryNumber: queue.appendedCount,
@@ -226,6 +258,7 @@ fun handleApproveChange(in: Incoming, msg: ApproveChange) {
     val changeHash = preimage.toCell().hash();
     var queue = storage.queue.load();
     queue.rememberApproval({ expiry: msg.expiry, changeHash });
+    assert (queue.waitingCount() < MAX_WAITING_ENTRIES) throw RegistryError.QueueFull;
     queue.append(msg.slotIndex, msg.oldLeaf, msg.newLeaf);
 
     val pubHash = beginCell()
@@ -239,7 +272,7 @@ fun handleApproveChange(in: Incoming, msg: ApproveChange) {
     ) throw RegistryError.InvalidApprovalProof;
 
     storage.queue = queue.toCell();
-    storage.publishCheckpoint(params);
+    storage.publishDueCheckpoint(params);
     storage.save();
     in.answer(in.balanceBefore() + params.updateFee, EntryQueued {
         entryNumber: queue.appendedCount,
@@ -263,9 +296,12 @@ fun handleApplyBatch(in: Incoming, msg: ApplyBatch) {
     // The old values and the chain value after k entries come from the
     // registry's own record, so a prover cannot invent, drop or reorder entries.
     val chainAfter = queue.waiting.mustGet(appliedCount);
+    // The proof names the receiver of the reward, so a copy pays the same one.
+    val (workchain, accountId) = msg.rewardReceiver.getWorkchainAndHash();
     val pubHash = sha256OfBuilders(
         beginCell().storeUint(TAG_BATCH, 128).storeUint(storage.root, 256).storeUint(msg.newRoot, 256),
         beginCell().storeUint(queue.appliedChain, 256).storeUint(chainAfter, 256).storeUint(msg.k, 32)
+            .storeInt(workchain, 8).storeUint(accountId, 256)
     ) & MASK_253;
     val proof = msg.proof.load();
     assert (
@@ -278,21 +314,37 @@ fun handleApplyBatch(in: Incoming, msg: ApplyBatch) {
     }
     queue.appliedChain = chainAfter;
     storage.queue = queue.toCell();
-    storage.root = msg.newRoot;
-    storage.publishCheckpoint(params);
+    storage.moveRoot(params, msg.newRoot);
     storage.save();
 
     // The rent reserve is never paid out. If the balance above it is too small,
     // the reward shrinks, but the batch still counts.
-    val balance = in.balanceBefore();
-    val reward = min(msg.k * params.rewardPerEntry, max(0, balance - params.rentReserve));
-    in.answer(balance - reward, BatchApplied { appliedCount, reward });
+    val reward = min(msg.k * params.rewardPerEntry, max(0, in.balanceBefore() - params.rentReserve));
+    // The unused value belongs to the sender, and the reward to the receiver in the
+    // proof. Neither message can use the value of the other. If one cannot be
+    // delivered, its value stays here, and the batch still counts.
+    val answer = createMessage({
+        bounce: BounceMode.NoBounce,
+        dest: in.sender,
+        value: 0,
+        body: BatchApplied { appliedCount, reward },
+    });
+    answer.send(SEND_MODE_CARRY_ALL_REMAINING_MESSAGE_VALUE | SEND_MODE_IGNORE_ERRORS);
+    if (reward > 0) {
+        val payout = createMessage({
+            bounce: BounceMode.NoBounce,
+            dest: msg.rewardReceiver,
+            value: reward,
+            body: BatchReward { appliedCount },
+        });
+        payout.send(SEND_MODE_REGULAR | SEND_MODE_IGNORE_ERRORS);
+    }
 }
 
 fun handlePublishCheckpoint(in: Incoming) {
     var storage = RegistryStorage.load();
     in.requireValue(0, GAS_PUBLISH);
-    assert (storage.publishCheckpoint(storage.params.load())) throw RegistryError.NothingToPublish;
+    assert (storage.publishDueCheckpoint(storage.params.load())) throw RegistryError.NothingToPublish;
     storage.save();
     in.answer(in.balanceBefore(), CheckpointPublished { root: storage.checkpointRoot });
 }
@@ -370,7 +422,7 @@ get fun checkpoints(): Checkpoints {
 // message would publish.
 get fun isRootAccepted(root: uint256): bool {
     var storage = RegistryStorage.load();
-    storage.publishCheckpoint(storage.params.load());
+    storage.publishDueCheckpoint(storage.params.load());
     return storage.isCheckpoint(root);
 }
 

@@ -64,9 +64,12 @@ export function approvalInput({ policySalt, sk }, change) {
   };
 }
 
-export function batchPubHash({ oldRoot, newRoot, chainBefore, chainAfter, k }) {
+// The receiver of the reward as 33 bytes: the workchain as a signed byte, then the account id.
+const receiverBytes = ({ workChain, hash }) => Buffer.concat([Buffer.from(Int8Array.of(workChain).buffer), hash]);
+
+export function batchPubHash({ oldRoot, newRoot, chainBefore, chainAfter, k, receiver }) {
   assert32(oldRoot, newRoot, chainBefore, chainAfter);
-  return toBigInt(sha256(tag('paa.batch.v0'), oldRoot, newRoot, chainBefore, chainAfter, uint32(k))) & MASK_253;
+  return toBigInt(sha256(tag('paa.batch.v0'), oldRoot, newRoot, chainBefore, chainAfter, uint32(k), receiverBytes(receiver))) & MASK_253;
 }
 
 // Applies one entry to a copy of `leaves`, or skips it if it does not fit.
@@ -81,8 +84,8 @@ const PADDING = { slotIndex: 0, oldLeaf: EMPTY_LEAF, newLeaf: EMPTY_LEAF };
 
 // Applies the next entries of the queue, at most `batchSize`. Returns the public
 // values, the input for the batch circuit, which entries were applied, and the
-// leaves after the batch. `padding` lets a test replace the unused entries.
-export function buildBatch({ leaves, chain, entries, batchSize = REGISTRY_CIRCUITS.batch_d20_n2.batchSize, depth = TREE_DEPTH, padding = PADDING }) {
+// leaves after the batch. `receiver` is the address that gets the reward. `padding` lets a test replace the unused entries.
+export function buildBatch({ leaves, chain, entries, receiver, batchSize = REGISTRY_CIRCUITS.batch_d20_n2.batchSize, depth = TREE_DEPTH, padding = PADDING }) {
   const k = entries.length;
   if (k < 1 || k > batchSize) throw new Error(`a batch has 1 to ${batchSize} entries`);
   const oldTree = policyTree(leaves, depth);
@@ -105,7 +108,7 @@ export function buildBatch({ leaves, chain, entries, batchSize = REGISTRY_CIRCUI
     leaves = result.leaves;
   }
 
-  const values = { oldRoot: oldTree.root, newRoot: policyTree(leaves, depth).root, chainBefore: chain, chainAfter, k };
+  const values = { oldRoot: oldTree.root, newRoot: policyTree(leaves, depth).root, chainBefore: chain, chainAfter, k, receiver };
   const pubHash = batchPubHash(values);
   const input = {
     pubHash: pubHash.toString(),
@@ -117,6 +120,7 @@ export function buildBatch({ leaves, chain, entries, batchSize = REGISTRY_CIRCUI
     newLeaf: all.map((e) => bits(e.newLeaf)),
     currentLeaf: openings.map((o) => o.currentLeaf),
     siblings: openings.map((o) => o.siblings),
+    receiver: bits(receiverBytes(receiver)),
   };
   return { ...values, pubHash, applied, leaves, input };
 }
@@ -140,6 +144,7 @@ export function dummyRegistry() {
     alice, bob, carol, aliceNew, bobNew, change,
     leaves: new Map([alice, bob, carol].map((o) => [o.slotIndex, o.leaf])),
     chain: count(0x91),
+    receiver: Address.parse(`0:${count(0xb1).toString('hex')}`),
     entries: [change(alice, aliceNew), change(bob, bobNew)],
     approval: {
       globalId: -3,

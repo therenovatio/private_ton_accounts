@@ -256,7 +256,7 @@ The chosen flow is called **attested forward**. The payment data travels through
 
 **Preparation**
 
-1. The app gets tree data from an indexer and uses the newest checkpoint.
+1. The app gets tree data from an indexer and uses the newest checkpoint. That can be a root that is due but not published yet, see [registry.md](registry.md#which-root-to-use).
 2. The device creates the proof for this payment.
 
 **Path A: the wallet pays the gas**
@@ -314,18 +314,17 @@ The state proof remains interesting as an optional part that can be replaced lat
 1. The app creates a new policy with a new salt and backs it up.
 2. The device proves that the current policy approves replacing the old leaf with the new leaf in this slot.
 3. The registry verifies this proof and adds the change to its queue.
-4. A batch prover applies the queue. The registry publishes the new root as a checkpoint with the first message that arrives after the checkpoint interval has passed. The owner's app should send that message itself.
-5. The old checkpoint expires after a short grace period. From then on, every wallet accepts only the new key.
+4. A batch prover applies the queue. The new root is due as a checkpoint as soon as the checkpoint interval has passed. From then on wallets can use it, whether or not anyone sends a message to the registry.
+5. The old checkpoint expires after a short grace period, which runs from the time when the new one was due. From then on, every wallet accepts only the new key.
 
 The user makes one change for all wallets. The old key keeps working until step 5 is complete. The total delay is the sum of these parts:
 
 - the wait in the queue and the batch proof,
 - the rest of the checkpoint interval,
-- the time until a message arrives that publishes the new root,
 - the grace period,
 - at most the time for which a wallet accepts a registry check, which is 600 seconds in version 0. This part only counts if the message from the registry to the wallet is delayed.
 
-The third part has no upper limit if nobody sends a message, and then a thief can use the old key all that time. See [registry.md](registry.md#checkpoints).
+After the batch, the old key therefore works for at most one interval and the grace period, plus the last part. A quiet registry does not give a thief more time. See [registry.md](registry.md#checkpoints).
 
 If a thief has the old secrets, the first change in the queue wins. The owner must act quickly.
 
@@ -355,11 +354,11 @@ The revised registry separates approval from application:
 1. **Approval.** The user proves knowledge of the policy behind the old leaf, and that it approves "slot `s`: old leaf to new leaf". The approved message also covers the network, the registry address, an expiry time and the proof-system id. The leaves are public, and the policy stays hidden.
 2. **Queue.** The registry verifies the approval and adds the entry to a chain of hashes. It stores one hash for each entry that waits. The entries themselves can be read from the registry's transactions.
 3. **Batch proof.** Anyone may submit a proof that moves the root forward over the next entries of the queue, in order. The batch circuit skips an entry if its old leaf does not match the tree.
-4. **Reward.** The batch prover receives part of the fees that the entries paid.
+4. **Reward.** The batch prover receives part of the fees that the entries paid. The proof names the receiver of the reward, so someone who copies a proof cannot take it.
 
 **The approval names no root.** An earlier version of this design required an approval under a recent checkpoint, which means a proof that the old leaf is in the tree. That check is not needed at this point: the batch circuit looks at the slot anyway, and it skips an entry that does not fit. Without a root, an approval cannot become invalid because of other users or because a checkpoint expires, and its circuit is smaller. The price is that the registry also accepts entries that will be skipped. Their sender pays the full fee for them.
 
-**One hash for each waiting entry.** An earlier version stored only the start and the end of the chain. Then every new entry would have changed the end of the chain, and a batch proof that was being created would have become invalid. The registry now remembers the hash after each waiting entry until a batch has processed it. The number of waiting entries is limited.
+**One hash for each waiting entry.** An earlier version stored only the start and the end of the chain. Then every new entry would have changed the end of the chain, and a batch proof that was being created would have become invalid. The registry now remembers the hash after each waiting entry until a batch has processed it. The number of waiting entries is limited, so that a frozen registry can always be restored. Registrations may fill only half of the places. The rest is reserved for approvals.
 
 **An approval works once.** An old approval would match again if a slot returned to an earlier leaf. New salts prevent this, but the registry cannot check that they are new. It therefore remembers each used approval until it expires, and it limits how far away the expiry time may be. See [registry.md](registry.md#replayed-approvals).
 
@@ -367,20 +366,21 @@ Adding an entry does not change the root, so it cannot invalidate other users' a
 
 What this does not solve:
 
-- Two batch provers can work on the same entries, and then only one is paid. A batch proof also does not name its prover, so someone who copies it can take the reward.
-- An attacker can still fill the queue, so a key change may have to wait behind paid spam. The effect depends on the fee, the batch size and the proving speed. With the setup used here, only 2 entries fit into one batch, and one proof takes about 1 second on a laptop. [registry.md](registry.md#batch-size) says what larger batches would need.
+- Two batch provers can work on the same entries, and then only one is paid.
+- An attacker can still pay for approvals until the registry accepts no more of them. With the example parameters this costs about 100 GRAM for up to one hour (estimate). Cheap registrations cannot do this, because they have their own lower limit. A key change that was accepted may have to wait behind up to 1,749 paid entries, about 15 minutes for one laptop (estimate). See [registry.md](registry.md#known-gaps).
+- The queue moves slowly. The effect depends on the fee, the batch size and the proving speed. With the setup used here, only 2 entries fit into one batch, and one proof takes about 1 second on a laptop. [registry.md](registry.md#batch-size) says what larger batches would need.
 - Batches are small because of the queue, not because of the tree. With Poseidon in the tree, the two paths of one entry take about 10,000 constraints. The SHA-256 chain takes about 59,000 for each entry.
 
 ### Checkpoints based on time
 
 Wallets accept roots called checkpoints. If the registry kept, for example, the last 100 roots, an attacker could push out all valid roots with 100 updates, for about 1 GRAM (estimate, same assumptions as above). The revised rules are:
 
-- The registry publishes at most one checkpoint per interval, for example every 30 to 60 seconds. Nothing on TON runs by itself, so the next incoming message triggers it.
-- The current checkpoint never expires.
-- When a checkpoint is replaced, it gets an expiry time: now plus the grace period.
+- The registry publishes at most one checkpoint per interval, for example every 30 to 60 seconds. Nothing on TON runs by itself, so the next incoming message writes it down. The registry treats a root as published from the moment when it was due.
+- The current checkpoint never expires while no newer root is due.
+- When a checkpoint is replaced, it gets an expiry time: the time when the new one was due, plus the grace period. The time of the message that writes this down does not matter.
 - Expired checkpoints are removed when a new one is published. Because of the interval, the list never holds more unexpired ones than the grace period divided by the interval, rounded up. A valid checkpoint is therefore never pushed out.
 
-The grace period must be longer than the time needed to create and deliver a proof. A longer period also gives a thief with an old key more time. It starts when the replacement is published, not when it was due, so a quiet registry gives that thief more time too.
+The grace period must be longer than the time needed to create and deliver a proof. A longer period also gives a thief with an old key more time. It runs from the due time so that a quiet registry gives that thief no additional time. The price is that a payment under the last published root can be refused when a newer root has been due for too long. Apps must therefore calculate which root is due, see [registry.md](registry.md#which-root-to-use).
 
 ### Spam and fees
 
@@ -412,7 +412,7 @@ The requirements are:
 
 - The registry keeps a rent reserve for several years and never spends it on gas, replies or rewards.
 - Anyone can add GRAM to the reserve.
-- The full state is public, so that anyone can restore a frozen registry. In version 0 this works only while the state fits into one message, which means up to about 4,000 entries in its two lists together. See [registry.md](registry.md#freezing-and-deletion).
+- The full state is public, so that anyone can restore a frozen registry. The state must fit into one message, so version 0 limits its two lists to 1,750 entries each. See [registry.md](registry.md#freezing-and-deletion).
 - Each wallet keeps its own minimum reserve.
 - A sandbox test covers freezing, deletion and deploying again. This test exists.
 
@@ -534,8 +534,8 @@ The circuits, the trusted setup, the wallet and the registry are the most critic
 | A gas key leaks | Gas is wasted down to the minimum balance | Separate counters, limited gas per message and a gas-key change by proof |
 | Junk proofs are sent | Gas is wasted | In path A only the gas key can cause a cost. In path B the sender pays |
 | A failing external message is replayed | The wallet pays again and again | Commit the gas counter first, and use the ignore-errors mode |
-| An old checkpoint is still accepted | A replaced key works until the checkpoint expires | A short grace period, and an app that publishes the new root as soon as it is due |
-| The update queue is flooded | Key changes are delayed | Fees and open batch proving. Not fully solved |
+| An old checkpoint is still accepted | A replaced key works until the checkpoint expires | A short grace period that runs from the time when the new root was due |
+| The update queue is flooded | Key changes are delayed | Fees, open batch proving, and places in the queue that registrations cannot take. An attacker who pays for approvals can still cause delays |
 | All indexers are offline | Users cannot build new proofs | Anyone can rebuild the tree from chain data |
 
 ### Properties to test before an audit
@@ -555,7 +555,7 @@ The circuits, the trusted setup, the wallet and the registry are the most critic
 - **Balances and transfers:** this design hides who controls a wallet, not what the wallet does.
 - **Use of this system:** once deployed, all its wallets have the same code and name the same registry. Anyone can list them. With few users, there are few people to hide among.
 - **Each payment:** every spend passes through the registry, so its transaction list shows all active wallets and when they were used.
-- **Choice of root:** the root shows roughly when a proof was prepared. Two wallets that use the same unusual root can be linked. Apps should always use the newest checkpoint.
+- **Choice of root:** the root shows roughly when a proof was prepared. Two wallets that use the same unusual root can be linked. Apps should always use the newest checkpoint, including one that is due but not published yet.
 - **Shared funding:** wallets topped up from the same source can still be linked. Fixing that needs a shielded pool, which is out of scope.
 - **Policy changes:** observers see that a slot changed and which account paid for it. Pay from an unrelated account or use a relayer. Several wallets that become active right after a change can also be linked to it, so apps should wait for a while.
 - **Exits and upgrades:** wallets that change their proof system form a smaller group.
@@ -679,10 +679,8 @@ The first version supports only the hash-preimage policy and runs in the sandbox
 - [ ] **Phone proving time.** How long does a proof take on a mid-range phone, and how much memory does it need? No published benchmark for BLS12-381 on phones was found. The rapidsnark prover has offered BLS12-381 since version 0.1.0, released on 14 December 2026.
 - [ ] **Exit-key scheme.** Which hash-based scheme is safe with backups and several devices? One-time keys are cheap but must never be reused. SLH-DSA-SHA2-128s has no such state but costs about 827,000 gas.
 - [ ] **Hardware-wallet signing.** Which policy scheme could keep the key off the proving device? The Ledger TON app supports only Ed25519, which is very large inside a circuit. Other vendors were not checked.
-- [ ] **Registry parameters.** Which fee, batch size, checkpoint interval and grace period keep key changes fast during a spam attack? Should emergency key changes have their own lane? [registry.md](registry.md#parameters) has example values, but no attack has been simulated.
-- [ ] **Start of the grace period.** Should it start when the new root was due instead of when it was published? That would limit how long an old key works in a quiet registry. In return, a payment made under the last published root could be refused without warning.
+- [ ] **Registry parameters.** Which fee, batch size, checkpoint interval and grace period keep key changes fast during a spam attack? Approvals have reserved places in the queue, but an attacker can pay for approvals too. [registry.md](registry.md#parameters) has example values, but no attack has been simulated.
 - [ ] **Larger batches.** Is a larger setup, or another way to bind the queue, worth it? See [registry.md](registry.md#batch-size).
-- [ ] **Reward of the batch prover.** Should the batch proof name the receiver of the reward, so that nobody can take it with a copied proof?
 - [ ] **Hard-fork coverage.** Would TON Core's hard-fork plan cover custom contracts such as this wallet? This needs a direct question to TON Core.
 - [ ] **Licence of the generated verifier.** Does the GPL apply to it? See [below](#licences-of-the-tools).
 - [x] **Deletion and redeployment.** Yes, in the sandbox both return with their original state. See [Rent reserve](#rent-reserve-a-fund-safety-requirement).

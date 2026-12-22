@@ -22,9 +22,10 @@ const EXIT = {
   rootNotAccepted: 700, notEnoughValue: 701, emptyLeaf: 702, treeFull: 703, queueFull: 704, unknownSlot: 705,
   approvalExpired: 706, expiryTooFar: 707, approvalAlreadyUsed: 708, tooManyApprovals: 709, invalidApprovalProof: 710,
   staleBatch: 711, invalidBatchSize: 712, batchBeyondQueue: 713, invalidBatchProof: 714, unsupportedProofSystem: 715,
-  nothingToPublish: 716, unknownMessage: 0xffff, cellUnderflow: 9, invalidPoint: 258, outOfGas: -14,
+  nothingToPublish: 716, registrationsFull: 717, unknownMessage: 0xffff, cellUnderflow: 9, invalidPoint: 258, outOfGas: -14,
 };
-const LIMIT = 12000; // waiting entries, and also remembered approvals
+const LIMIT = 1750; // waiting entries, and also remembered approvals
+const REGISTRATION_LIMIT = 875; // a registration is refused if so many entries wait
 const SLOTS = 2 ** 20;
 const YEAR = 365 * 24 * 3600;
 const { checkpointInterval: INTERVAL, gracePeriod: GRACE, maxApprovalLifetime: LIFETIME } = EXAMPLE_PARAMS;
@@ -213,7 +214,7 @@ test('a change whose old leaf is stale is queued, paid for and skipped', async (
   const world = await withTwoPolicies();
   accepted(await world.send(await world.approval(0, A, C)));
   accepted(await world.send(await world.approval(0, A, D))); // the first change in the queue wins
-  assert.deepEqual(world.model.nextBatch(2).applied, [true, false]);
+  assert.deepEqual(world.model.nextBatch(2, world.user.address).applied, [true, false]);
   accepted(await world.send(await world.batch(2)));
   assert.equal(world.model.leaves.get(0), world.model.entries[2].newLeaf);
 
@@ -238,7 +239,7 @@ test('a used approval cannot be used again, even after the slot has returned to 
   assert.ok(world.model.leaves.get(0).equals(A.leaf), 'slot 0 holds the old leaf again');
   // The circuit would apply the old change now, so only the contract stops it.
   const replay = { slotIndex: 0, oldLeaf: A.leaf, newLeaf: C.leaf };
-  assert.deepEqual(buildBatch({ leaves: world.model.leaves, chain: EMPTY_CHAIN, entries: [replay] }).applied, [true]);
+  assert.deepEqual(buildBatch({ leaves: world.model.leaves, chain: EMPTY_CHAIN, entries: [replay], receiver: world.user.address }).applied, [true]);
   refused(await world.send(approval), EXIT.approvalAlreadyUsed);
   world.chain.now = NOW + 1799;
   refused(await world.send(approval), EXIT.approvalAlreadyUsed);
@@ -271,25 +272,94 @@ test('when two provers race, the second one is refused and gets its value back',
   report('late batch, refused', refused(await world.send(second), EXIT.staleBatch));
   refused(await world.send(first), EXIT.staleBatch);
   // Claiming the current position does not make the old proof valid.
-  const { newRoot, k, input } = buildBatch({ leaves: new Map(), chain: EMPTY_CHAIN, entries: [registration(0, A.leaf)] });
-  const renumbered = applyBatch({ appliedCount: 2, k, newRoot }, await proofCell(REGISTRY_CIRCUIT_NAMES.batch, input, prover));
+  const { newRoot, k, input } = buildBatch({ leaves: new Map(), chain: EMPTY_CHAIN, entries: [registration(0, A.leaf)], receiver: world.user.address });
+  const renumbered = applyBatch({ appliedCount: 2, k, newRoot, receiver: world.user.address }, await proofCell(REGISTRY_CIRCUIT_NAMES.batch, input, prover));
   refused(await world.send(renumbered), EXIT.invalidBatchProof);
   accepted(await world.send(await world.batch(1)));
 });
 
-test('batches can be proven ahead, and whoever delivers a proof gets the reward', async () => {
+test('batches can be proven ahead', async () => {
   const world = await createWorld();
   for (const { leaf } of [A, B, C, D]) accepted(await world.register(leaf));
+  const receiver = world.user.address;
   const one = await world.batch(2);
   // The second proof starts from the state that the first batch will leave.
-  const { leaves, chainAfter } = world.model.nextBatch(2);
-  const next = buildBatch({ leaves, chain: chainAfter, entries: world.model.entries.slice(2) });
+  const { leaves, chainAfter } = world.model.nextBatch(2, receiver);
+  const next = buildBatch({ leaves, chain: chainAfter, entries: world.model.entries.slice(2), receiver });
   const two = applyBatch({ appliedCount: 2, ...next }, await proofCell(REGISTRY_CIRCUIT_NAMES.batch, next.input, prover));
   accepted(await world.send(one));
+  accepted(await world.send(two));
+});
+
+test('a copied batch proof pays the receiver in the proof, whoever sends it', async () => {
+  const world = await createWorld();
+  for (const { leaf } of [A, B]) accepted(await world.register(leaf));
+  const honest = await world.chain.treasury('honest prover');
   const copier = await world.chain.treasury('copier');
-  const result = accepted(await world.send(two, { from: copier.address }));
+  const original = await world.batch(2, { receiver: honest.address });
+
+  // The copier cannot put another receiver next to the proof.
+  const otherWorkchain = new Address(-1, honest.address.hash);
+  for (const receiver of [copier.address, otherWorkchain, new Address(0, Buffer.alloc(32))]) {
+    const changed = await world.batch(2, { receiver: honest.address, claim: { receiver } });
+    refused(await world.send(changed, { from: copier.address }), EXIT.invalidBatchProof);
+  }
+
+  // The exact copy works, but it works for the honest prover. RegistrySandbox.send
+  // has checked that the copier gets back no more than the unused value.
+  const before = await honest.getBalance();
+  const result = accepted(await world.send(original, { from: copier.address }));
   assert.ok(result.answer.info.dest.equals(copier.address));
-  assert.ok(result.answer.info.value.coins > toNano('1'), 'the value and the reward');
+  assert.ok(result.answer.info.value.coins < toNano('1'), 'the copier only paid for the gas');
+  assert.ok(result.payout.info.dest.equals(honest.address));
+  const payout = result.payout.body.beginParse();
+  assert.deepEqual([payout.loadUint(32), payout.loadUint(64), payout.remainingBits], [OP_REGISTRY.batchReward, 2, 0]);
+  const received = await honest.getBalance() - before;
+  assert.ok(received > toNano('0.039') && received < toNano('0.04'), `the reward, less message fees: ${fromNano(received)}`);
+  refused(await world.send(original, { from: honest.address }), EXIT.staleBatch); // too late, but already paid
+});
+
+test('a reward can go to the masterchain, and a reward that cannot be delivered stays in the registry', async () => {
+  const masterchain = new Address(-1, Buffer.alloc(32, 0x66));
+  const world = await createWorld();
+  accepted(await world.register(A.leaf));
+  const { payout } = accepted(await world.send(await world.batch(1, { receiver: masterchain })));
+  assert.ok(payout.info.dest.equals(masterchain));
+
+  // No such workchain exists. Neither the reward nor the unused value goes astray.
+  const other = await createWorld();
+  accepted(await other.register(A.leaf));
+  const body = await other.batch(1, { receiver: new Address(5, masterchain.hash) });
+  const before = await other.balance();
+  const { transactions } = await other.chain.sendMessage(internal({ from: other.user.address, to: other.address, value: toNano('1'), bounce: true, body }));
+  const [tx] = await other.observe(transactions);
+  const { computePhase, actionPhase } = tx.description;
+  assert.deepEqual([computePhase.exitCode, actionPhase.success, actionPhase.skippedActions, tx.outMessagesCount], [0, true, 1, 1]);
+  const [answer] = tx.outMessages.values();
+  assert.ok(answer.info.dest.equals(other.user.address));
+  assert.ok(answer.info.value.coins < toNano('1'));
+  assert.equal(await other.balance(), before);
+  assert.equal((await readState(other)).appliedCount, 1);
+});
+
+test('if the answer of a batch cannot be delivered, the batch still counts and the reward is paid', async () => {
+  const world = await createWorld();
+  accepted(await world.register(A.leaf));
+  const body = await world.batch(1);
+  const [before, value] = [await world.balance(), toNano('1')];
+  // No such workchain exists, so the unused value cannot go back to this sender.
+  const from = new Address(5, Buffer.alloc(32, 0x55));
+  const { transactions } = await world.chain.sendMessage(internal({ from, to: world.address, value, bounce: true, body }));
+  const [tx] = await world.observe(transactions);
+  const { computePhase, actionPhase } = tx.description;
+  assert.deepEqual([computePhase.exitCode, actionPhase.success, actionPhase.skippedActions, tx.outMessagesCount], [0, true, 1, 1]);
+  assert.equal((await readState(world)).appliedCount, 1);
+  const [payout] = tx.outMessages.values();
+  assert.ok(payout.info.dest.equals(world.user.address));
+  assert.equal(payout.body.beginParse().loadUint(32), OP_REGISTRY.batchReward);
+  const { rewardPerEntry } = EXAMPLE_PARAMS;
+  assert.equal(payout.info.value.coins + actionPhase.totalFwdFees, rewardPerEntry);
+  assert.equal(await world.balance(), before + value - computePhase.gasFees - rewardPerEntry);
 });
 
 test('new entries do not invalidate an approval or a batch proof that is on its way', async () => {
@@ -307,7 +377,8 @@ test('new entries do not invalidate an approval or a batch proof that is on its 
 
 test('a batch must cover the real queue, in order', async () => {
   const world = await createWorld();
-  const empty = { appliedCount: 0, k: 1, newRoot: EMPTY_ROOT };
+  const receiver = world.user.address;
+  const empty = { appliedCount: 0, k: 1, newRoot: EMPTY_ROOT, receiver };
   refused(await world.send(applyBatch(empty, NO_PROOF)), EXIT.batchBeyondQueue); // empty queue
   accepted(await world.register(A.leaf));
   refused(await world.send(applyBatch({ ...empty, k: 0 }, NO_PROOF)), EXIT.invalidBatchSize);
@@ -319,7 +390,7 @@ test('a batch must cover the real queue, in order', async () => {
 
   // Valid proofs of a history that did not happen.
   const forge = async (entries, claim = {}) => {
-    const b = buildBatch({ leaves: new Map(), chain: EMPTY_CHAIN, entries });
+    const b = buildBatch({ leaves: new Map(), chain: EMPTY_CHAIN, entries, receiver });
     return applyBatch({ appliedCount: 0, ...b, ...claim }, await proofCell(REGISTRY_CIRCUIT_NAMES.batch, b.input, prover));
   };
   const [a, b] = [registration(0, A.leaf), registration(1, B.leaf)];
@@ -376,29 +447,148 @@ test('checkpoints: one per interval, a replaced one lasts for the grace period, 
   accepted(await world.send(attest(second)));
 });
 
-// A known gap, see "Checkpoints" in docs/registry.md.
-test('a replaced key expires in time only if someone publishes the new root as soon as it is due', async () => {
-  for (const publishInTime of [true, false]) {
-    const world = await withTwoPolicies();
-    const old = world.model.root; // published at NOW
-    accepted(await world.send(await world.approval(0, A, C)));
-    accepted(await world.send(await world.batch(1)));
-    assert.ok(!world.model.root.equals(old), 'the change is applied, but its root is not due yet');
-    let publishedAt = NOW + INTERVAL;
-    if (publishInTime) {
-      world.chain.now = publishedAt;
-      accepted(await world.send(publishCheckpoint()));
-    } else {
-      publishedAt = NOW + YEAR;
-      world.chain.now = publishedAt;
-      accepted(await world.send(attest(old))); // the thief's own request publishes the new root
-      assert.ok(world.model.checkpointRoot.equals(world.model.root));
-    }
-    world.chain.now = publishedAt + GRACE - 1;
-    accepted(await world.send(attest(old)));
-    world.chain.now = publishedAt + GRACE;
-    refused(await world.send(attest(old)), EXIT.rootNotAccepted);
+// Slot 0 changes from A to C at NOW, when the old root has just been published.
+async function withPendingChange() {
+  const world = await withTwoPolicies();
+  const old = world.model.root;
+  accepted(await world.send(await world.approval(0, A, C)));
+  accepted(await world.send(await world.batch(1)));
+  assert.ok(!world.model.root.equals(old) && world.model.checkpointRoot.equals(old), 'applied, but not due yet');
+  return { world, old, due: NOW + INTERVAL };
+}
+
+test('in a quiet registry, the grace period of an old root runs from the time when the new one was due', async () => {
+  for (const [silence, valid] of [[-1, true], [0, true], [GRACE - 1, true], [GRACE, false], [YEAR, false]]) {
+    const { world, old, due } = await withPendingChange();
+    world.chain.now = due + silence;
+    assert.equal(await isAccepted(world, old), valid);
+    // This is the first message since the change.
+    const result = await world.send(attest(old));
+    valid ? accepted(result) : refused(result, EXIT.rootNotAccepted);
+    if (silence < 0) refused(await world.send(attest(world.model.root)), EXIT.rootNotAccepted);
+    else accepted(await world.send(attest(world.model.root)));
   }
+});
+
+test('a request under an old root does not extend its grace period', async () => {
+  const { world, old, due } = await withPendingChange();
+  world.chain.now = due + GRACE - 1;
+  accepted(await world.send(attest(old))); // publishes the new root, late
+  assert.ok(world.model.checkpointRoot.equals(world.model.root));
+  world.chain.now = due + GRACE;
+  refused(await world.send(attest(old)), EXIT.rootNotAccepted);
+});
+
+test('the current checkpoint does not expire while no newer root was applied', async () => {
+  const world = await withTwoPolicies();
+  accepted(await world.send(await world.approval(0, A, C))); // waits, but no batch applies it
+  world.chain.now = NOW + 5 * YEAR;
+  const current = world.model.root;
+  assert.ok(await isAccepted(world, current));
+  accepted(await world.send(attest(current)));
+  // A batch after such a silence is published at once. Only now does the time run.
+  accepted(await world.send(await world.batch(1)));
+  assert.ok(world.model.checkpointRoot.equals(world.model.root));
+  world.chain.now += GRACE - 1;
+  accepted(await world.send(attest(current)));
+  world.chain.now += 1;
+  refused(await world.send(attest(current)), EXIT.rootNotAccepted);
+});
+
+test('a root that was due stays valid for a grace period, also if a batch replaces it before anyone published it', async () => {
+  const { world, old, due } = await withPendingChange();
+  const middle = world.model.root;
+  accepted(await world.register(D.leaf));
+  const batch = await world.batch(1);
+  world.chain.now = due + INTERVAL + 5;
+  assert.ok(await isAccepted(world, middle));
+  accepted(await world.send(batch)); // publishes both: the middle root, and then its own
+  assert.ok(world.model.checkpointRoot.equals(world.model.root));
+  const replacedAt = world.chain.now;
+  world.chain.now = due + GRACE - 1;
+  accepted(await world.send(attest(old)));
+  world.chain.now = due + GRACE;
+  refused(await world.send(attest(old)), EXIT.rootNotAccepted);
+  world.chain.now = replacedAt + GRACE - 1;
+  accepted(await world.send(attest(middle)));
+  world.chain.now = replacedAt + GRACE;
+  refused(await world.send(attest(middle)), EXIT.rootNotAccepted);
+  accepted(await world.send(attest(world.model.root)));
+});
+
+test('it makes no difference to the accepted roots whether somebody publishes a root in time', async () => {
+  // The time of the next message after the due time.
+  for (const later of [INTERVAL / 2, GRACE - INTERVAL, GRACE - 1, GRACE, GRACE + 1]) {
+    const outcomes = [];
+    for (const publishInTime of [true, false]) {
+      const { world, old, due } = await withPendingChange();
+      if (publishInTime) {
+        world.chain.now = due;
+        accepted(await world.send(publishCheckpoint()));
+      }
+      world.chain.now = due + later;
+      accepted(await world.register(D.leaf)); // publishes the root if nobody has
+      const c = await world.get('checkpoints');
+      const [current, since] = [c.readBigNumber(), c.readNumber()];
+      assert.deepEqual([current, since], [toBigInt(world.model.root), due]);
+      // The lists themselves can differ in expired roots, which are not accepted.
+      const unexpired = [...world.model.replaced].filter(([, time]) => time > world.chain.now).sort();
+      const roots = [EMPTY_ROOT, old, world.model.root];
+      outcomes.push({ current, since, unexpired, accepted: await Promise.all(roots.map((root) => isAccepted(world, root))) });
+    }
+    assert.deepEqual(outcomes[0], outcomes[1], `${later} seconds after the due time`);
+    // The empty tree was replaced one interval before the old root.
+    assert.deepEqual(outcomes[0].accepted, [later < GRACE - INTERVAL, later < GRACE, true]);
+  }
+});
+
+test('a batch that only skips entries does not restart the checkpoint interval', async () => {
+  const world = await withTwoPolicies(); // publishes a checkpoint at NOW
+  accepted(await world.send(await world.approval(0, D, E))); // slot 0 holds A, so this does not fit
+  accepted(await world.send(await world.approval(0, A, C)));
+  assert.deepEqual(world.model.nextBatch(2, world.user.address).applied, [false, true]);
+  const readCheckpoint = async () => {
+    const c = await world.get('checkpoints');
+    return [c.readBigNumber(), c.readNumber(), c.readCellOpt()?.hash().toString('hex')];
+  };
+  const before = await readCheckpoint();
+  assert.equal(before[1], NOW);
+
+  world.chain.now = NOW + 1000;
+  const root = await rootOf(world);
+  accepted(await world.send(await world.batch(1)));
+  assert.equal((await readState(world)).appliedCount, 3);
+  assert.equal(await rootOf(world), root);
+  assert.deepEqual(await readCheckpoint(), before);
+
+  // The interval ended long ago, so the next real change is published at once.
+  world.chain.now = NOW + 1001;
+  accepted(await world.send(await world.batch(1)));
+  assert.deepEqual((await readCheckpoint()).slice(0, 2), [toBigInt(world.model.root), NOW + 1001]);
+  assert.notEqual(await rootOf(world), root);
+});
+
+test('a client can compute from the get-methods which root is due and how long a root is accepted', async () => {
+  const { world, old, due } = await withPendingChange();
+  // The rule in "Which root to use" of docs/registry.md.
+  const usable = async (now) => {
+    const { root } = await readState(world);
+    const c = await world.get('checkpoints');
+    const [current, since] = [c.readBigNumber(), c.readNumber()];
+    const p = await world.get('parameters');
+    const [interval, grace] = [p.skip(1).readNumber(), p.readNumber()];
+    if (root === current) return { root, currentUntil: Infinity };
+    return { root: now >= since + interval ? root : current, currentUntil: since + interval + grace };
+  };
+  for (const now of [NOW, due - 1, due, due + GRACE - 1, due + GRACE, due + YEAR]) {
+    world.chain.now = now;
+    const { root, currentUntil } = await usable(now);
+    assert.equal(root, toBigInt(now < due ? old : world.model.root));
+    assert.ok(await isAccepted(world, root));
+    assert.equal(await isAccepted(world, old), now < currentUntil);
+  }
+  accepted(await world.send(publishCheckpoint()));
+  assert.deepEqual(await usable(world.chain.now), { root: toBigInt(world.model.root), currentUntil: Infinity });
 });
 
 test('a request with a root that has just become due publishes it first', async () => {
@@ -485,7 +675,7 @@ test('a request with an accepted root is forwarded with its value', async () => 
 test('a root that was never a checkpoint is refused, and the value returns', async () => {
   const world = await withTwoPolicies();
   accepted(await world.register(C.leaf));
-  const { newRoot } = world.model.nextBatch(1); // correct, but not applied yet
+  const { newRoot } = world.model.nextBatch(1, world.user.address); // correct, but not applied yet
   for (const root of [fakeHash(1), Buffer.alloc(32), newRoot]) {
     const value = toNano('0.3');
     const { sent } = refused(await world.send(attest(root), { value }), EXIT.rootNotAccepted);
@@ -664,7 +854,7 @@ test('no message can take the balance below the rent reserve', async () => {
     await world.setBalance(start);
     const refusedForms = [
       registerLeaf(EMPTY_LEAF), approveChange({ slotIndex: 0, oldLeaf: A.leaf, newLeaf: C.leaf, expiry: NOW }, NO_PROOF),
-      applyBatch({ appliedCount: 0, k: 1, newRoot: EMPTY_ROOT }, NO_PROOF), attest(fakeHash(1)),
+      applyBatch({ appliedCount: 0, k: 1, newRoot: EMPTY_ROOT, receiver: world.user.address }, NO_PROOF), attest(fakeHash(1)),
       beginCell().storeUint(0x12345678, 32).endCell(),
     ];
     // The batch comes first, so that no other fee has been paid in yet.
@@ -742,33 +932,39 @@ function countCells(cell, seen = new Set()) {
   }
   return seen.size;
 }
+function countBits(cell, seen = new Set()) {
+  const hash = cell.hash().toString('hex');
+  if (seen.has(hash)) return 0;
+  seen.add(hash);
+  return cell.refs.reduce((sum, ref) => sum + countBits(ref, seen), cell.bits.length);
+}
 
-// One place is left in each list, and 12 checkpoints have expired.
-const fillLists = (approvalExpiry) => (model) => {
+// Fills both lists and adds 12 replaced checkpoints, by default expired ones. One
+// place is left in each list unless `waiting` and `used` say something else.
+const fillLists = (approvalExpiry, { waiting = LIMIT - 1, used = LIMIT - 1, replacedUntil = NOW - 1 } = {}) => (model) => {
   model.nextSlot = 5;
   model.append(registration(0, A.leaf)); // the first two are real, for the batch
   model.append(registration(1, B.leaf));
-  while (model.entries.length < LIMIT - 1) {
+  while (model.entries.length < waiting) {
     model.entries.push(null);
     model.chain.push(fakeHash(model.entries.length));
   }
-  for (let i = 0; i < LIMIT - 1; i++) {
+  for (let i = 0; i < used; i++) {
     const expiry = approvalExpiry - (i % 1000);
     model.used.set(expiry.toString(16).padStart(8, '0') + fakeHash(-i).toString('hex'), expiry);
   }
-  for (let i = 0; i < 12; i++) model.replaced.set(fakeHash(i).toString('hex'), NOW - 1);
+  for (let i = 0; i < 12; i++) model.replaced.set(fakeHash(i).toString('hex'), replacedUntil);
 };
 
 test('at the limit of waiting entries and approvals the registry still works, and it refuses more', async () => {
   const full = await createWorld({ prepare: fillLists(NOW + LIFETIME) });
   report('approval with full lists', accepted(await full.send(await full.approval(0, A, C))));
-  // Mainnet allows 65,536 cells for one account, and the sandbox enforces it.
-  const seen = new Set();
-  console.log(`cells of the stored data with full lists: ${countCells(await full.data(), seen)}, with the code: ${countCells(code, seen)}`);
-  refused(await full.register(C.leaf), EXIT.queueFull);
+  refused(await full.register(C.leaf), EXIT.registrationsFull);
   report('batch with full lists that also publishes a checkpoint', accepted(await full.send(await full.batch(2))));
   refused(await full.send(await full.approval(0, A, D)), EXIT.tooManyApprovals);
-  report('registration with full lists', accepted(await full.register(C.leaf)));
+
+  const almost = await createWorld({ prepare: fillLists(NOW + LIFETIME, { waiting: REGISTRATION_LIMIT - 1 }) });
+  report('last registration with the other list full', accepted(await almost.register(C.leaf)));
 
   const expired = await createWorld({ prepare: fillLists(NOW) });
   report('approval with full lists that forgets two others', accepted(await expired.send(await expired.approval(0, A, C))));
@@ -789,30 +985,51 @@ test('the gas bounds cover full lists, two forgotten approvals and 12 expired ch
     ATTEST: () => attest(EMPTY_ROOT),
   };
   assert.deepEqual(Object.keys(messages).sort(), Object.keys(gasBounds).sort());
-  const prepare = (model) => {
-    fillLists(NOW)(model);
+  const prepare = (waiting) => (model) => {
+    fillLists(NOW, { waiting })(model);
     model.checkpointRoot = fakeHash(100); // so a new root is due
+    model.checkpointTime = NOW - 2 * INTERVAL; // and a batch can publish two
   };
   for (const [i, [name, message]] of Object.entries(messages).entries()) {
-    const world = await createWorld({ prepare });
+    const world = await createWorld({ prepare: prepare(name === 'REGISTER' ? REGISTRATION_LIMIT - 1 : LIMIT - 1) });
     const value = (await world.get('requiredValues')).skip(i).readBigNumber();
     const result = accepted(await world.send(await message(world), { value }));
     report(`worst case, ${name}`, result);
-    assert.equal(world.model.replaced.size, 1, 'the 12 expired checkpoints are gone');
+    assert.equal(world.model.replaced.size, name === 'BATCH' ? 2 : 1, 'the 12 expired checkpoints are gone');
     assert.ok(result.gas <= gasBounds[name], `${name} used ${result.gas} gas`);
   }
 });
 
-// A known gap, see docs/registry.md.
-test('registrations can fill the queue, and then a policy change has to wait', async () => {
-  const prepare = (model) => {
-    fillLists(NOW)(model);
-    model.used.clear();
-  };
-  const world = await createWorld({ prepare });
-  const last = accepted(await world.register(C.leaf));
+test('registrations cannot take the places that are reserved for policy changes', async () => {
+  const world = await withTwoPolicies();
+  // All but the last three waiting entries come from the model, to save time.
+  const { model } = world;
+  while (model.entries.length - model.appliedCount < REGISTRATION_LIMIT - 3) {
+    model.append(registration(model.nextSlot, fakeHash(model.nextSlot)));
+    model.nextSlot += 1;
+  }
+  const contract = await world.contract();
+  contract.account = createShardAccount({ address: world.address, code, data: model.data(), balance: await world.balance() });
+  let last;
+  for (let i = 0; i < 3; i++) last = accepted(await world.register(C.leaf));
   console.log(`cost of one registration: ${fromNano(toNano('1') - last.answer.info.value.coins)} GRAM`);
-  const approval = await world.approval(0, A, C);
+  refused(await world.register(C.leaf), EXIT.registrationsFull);
+
+  // An approval still gets in. It counts as a waiting entry for registrations too.
+  const approval = accepted(await world.send(await world.approval(0, A, C)));
+  console.log(`cost of one approval: ${fromNano(toNano('1') - approval.answer.info.value.coins)} GRAM`);
+  assert.equal(readAnswer(approval).skip(32).loadUint(64), 2 + REGISTRATION_LIMIT + 1);
+  refused(await world.register(C.leaf), EXIT.registrationsFull);
+  accepted(await world.send(await world.batch(2)));
+  accepted(await world.register(C.leaf));
+  refused(await world.register(C.leaf), EXIT.registrationsFull);
+});
+
+// What remains open, see docs/registry.md.
+test('approvals can fill the whole queue, and then a policy change has to wait', async () => {
+  const world = await createWorld({ prepare: fillLists(NOW, { used: 0 }) });
+  accepted(await world.send(await world.approval(0, A, C)));
+  const approval = await world.approval(0, A, D);
   refused(await world.send(approval), EXIT.queueFull);
   accepted(await world.send(await world.batch(2)));
   accepted(await world.send(approval));
@@ -823,6 +1040,7 @@ test('one message can drop all expired checkpoints within the documented gas', a
   const prepare = (model) => {
     for (let i = 0; i < 12; i++) model.replaced.set(fakeHash(i).toString('hex'), NOW - i);
     model.checkpointRoot = fakeHash(100);
+    model.checkpointTime = NOW - INTERVAL;
   };
   const world = await createWorld({ prepare });
   const result = accepted(await world.send(attest(EMPTY_ROOT)));
@@ -858,33 +1076,59 @@ test('a registry that cannot pay its rent is frozen, and public data restores it
   accepted(await world.send(attest(world.model.root)));
 });
 
-// A known gap: a message has at most 8,192 cells, and the state of an account more.
-test('a frozen registry with too many waiting entries does not fit into the message that restores it', async () => {
+// Freezes the registry and delivers its state in one message from a contract, so
+// that TON's limits for messages apply.
+async function restore(world) {
   const sender = new Address(0, Buffer.alloc(32, 0x55));
-  const senderCode = await compileTolk('tests/contracts/state-sender.tolk');
-  for (const [entries, actionCode, status] of [[4000, 0, 'active'], [4200, 40, 'frozen']]) {
-    const world = await createWorld({
-      prepare: (model) => {
-        model.nextSlot = entries;
-        for (let i = 0; i < entries; i++) {
-          model.entries.push(null);
-          model.chain.push(fakeHash(i));
-        }
-      },
-    });
-    const state = beginCell().store(storeStateInit({ code, data: await world.data() })).endCell();
-    const contract = await world.contract();
-    const { account } = contract;
-    account.account.storage.state = { type: 'frozen', stateHash: toBigInt(state.hash()) };
-    contract.account = account;
-    (await world.chain.getContract(sender)).account = createShardAccount({
-      address: sender, code: senderCode, balance: toNano('100'),
-      data: beginCell().storeAddress(world.address).storeCoins(toNano('6')).storeRef(state).endCell(),
-    });
-    const { transactions } = await world.chain.sendMessage(internal({ from: world.user.address, to: sender, value: toNano('1'), body: Cell.EMPTY }));
-    assert.equal(transactions[0].description.actionPhase.resultCode, actionCode, `${entries} waiting entries`);
-    assert.equal((await world.contract()).accountState.type, status);
-  }
+  const state = beginCell().store(storeStateInit({ code, data: world.model.data() })).endCell();
+  const contract = await world.contract();
+  const { account } = contract;
+  account.account.storage.state = { type: 'frozen', stateHash: toBigInt(state.hash()) };
+  contract.account = account;
+  assert.equal((await world.contract()).accountState.type, 'frozen');
+  (await world.chain.getContract(sender)).account = createShardAccount({
+    address: sender, code: await compileTolk('tests/contracts/state-sender.tolk'), balance: toNano('100'),
+    data: beginCell().storeAddress(world.address).storeCoins(toNano('6')).storeRef(state).endCell(),
+  });
+  const { transactions } = await world.chain.sendMessage(internal({ from: world.user.address, to: sender, value: toNano('1'), body: Cell.EMPTY }));
+  const [message] = transactions[0].outMessages.values();
+  return {
+    actionCode: transactions[0].description.actionPhase.resultCode,
+    status: (await world.contract()).accountState.type,
+    cells: 1 + countCells(state), // and the cell of the message itself
+    bits: countBits(state),
+    fee: message && transactions[0].description.actionPhase.totalFwdFees,
+  };
+}
+const MAX_MESSAGE_CELLS = 8192;
+const MAX_MESSAGE_BITS = 2 ** 21;
+
+test('a frozen registry with both lists at their limits can be restored by one message', async () => {
+  // 12 replaced checkpoints are the most that `checkParams` allows.
+  const params = { gracePeriod: 12 * INTERVAL };
+  const world = await createWorld({ params, prepare: fillLists(NOW + LIFETIME, { waiting: LIMIT, used: LIMIT, replacedUntil: NOW + 1 }) });
+  const data = await world.data();
+  const seen = new Set();
+  console.log(`cells of the largest state: ${countCells(data, seen)}, with the code: ${countCells(code, seen)}, bits: ${countBits(data) + countBits(code)}`);
+  const result = await restore(world);
+  console.log(`message that restores it: ${result.cells} cells, ${result.bits} bits, message fee ${fromNano(result.fee)} GRAM`);
+  assert.deepEqual([result.actionCode, result.status], [0, 'active']);
+  assert.ok(result.cells <= 0.9 * MAX_MESSAGE_CELLS, 'a clear margin');
+  assert.ok(result.bits <= 0.9 * MAX_MESSAGE_BITS, 'a clear margin');
+
+  // The complete state is back, with every limit still in force.
+  assert.ok((await world.data()).equals(data));
+  refused(await world.register(C.leaf), EXIT.registrationsFull);
+  refused(await world.send(await world.approval(0, A, C)), EXIT.tooManyApprovals);
+  accepted(await world.send(attest(EMPTY_ROOT)));
+  accepted(await world.send(await world.batch(2)));
+});
+
+test('without the limits, a large state would not fit into the message that restores it', async () => {
+  const world = await createWorld({ prepare: fillLists(NOW + LIFETIME, { waiting: 2100, used: 2100 }) });
+  const { actionCode, status, cells } = await restore(world);
+  assert.deepEqual([actionCode, status], [40, 'frozen']);
+  assert.ok(cells > MAX_MESSAGE_CELLS);
 });
 
 test('a deleted registry comes back empty, and a stranger can take the slots', async () => {

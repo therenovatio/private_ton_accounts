@@ -12,6 +12,7 @@ import { ensureSetup, files, prove, readJson, verify, witnessFromInput } from '.
 export const OP_REGISTRY = {
   register: 0x50414140, approve: 0x50414141, applyBatch: 0x50414142, publish: 0x50414143,
   entryQueued: 0x50414148, batchApplied: 0x50414149, checkpointPublished: 0x5041414a,
+  batchReward: 0x5041414b,
 };
 const OP_ATTEST_REQUEST = 0x50414131;
 export const REGISTRY_CIRCUIT_NAMES = { approval: 'approval', batch: 'batch_d20_n2' };
@@ -71,12 +72,13 @@ export const approveChange = ({ slotIndex, oldLeaf, newLeaf, expiry }, proof) =>
     .storeRef(proof)
     .endCell();
 
-export const applyBatch = ({ appliedCount, k, newRoot }, proof) =>
+export const applyBatch = ({ appliedCount, k, newRoot, receiver }, proof) =>
   beginCell()
     .storeUint(OP_REGISTRY.applyBatch, 32)
     .storeUint(appliedCount, 64)
     .storeUint(k, 8)
     .storeBuffer(newRoot, 32)
+    .storeAddress(receiver)
     .storeRef(proof)
     .endCell();
 
@@ -142,10 +144,11 @@ export class RegistryModel {
       .endCell();
   }
 
-  // The next `k` waiting entries as input for the batch circuit.
-  nextBatch(k) {
+  // The next `k` waiting entries as input for the batch circuit. `receiver` gets the reward.
+  nextBatch(k, receiver) {
     const batch = buildBatch({
       leaves: this.leaves, chain: this.chain[this.appliedCount], entries: this.entries.slice(this.appliedCount, this.appliedCount + k),
+      receiver,
     });
     return { ...batch, appliedCount: this.appliedCount };
   }
@@ -155,12 +158,20 @@ export class RegistryModel {
     this.chain.push(chainNext(this.chain.at(-1), entry));
   }
 
-  publish(now) {
-    if (this.root.equals(this.checkpointRoot) || now < this.checkpointTime + this.params.checkpointInterval) return;
+  replaceCheckpoint(dueTime, now) {
     for (const [root, time] of this.replaced) if (time <= now) this.replaced.delete(root);
-    this.replaced.set(this.checkpointRoot.toString('hex'), now + this.params.gracePeriod);
+    const refusedFrom = dueTime + this.params.gracePeriod;
+    if (refusedFrom > now) this.replaced.set(this.checkpointRoot.toString('hex'), refusedFrom);
     this.checkpointRoot = this.root;
-    this.checkpointTime = now;
+    this.checkpointTime = dueTime;
+  }
+
+  get nextCheckpointTime() {
+    return this.checkpointTime + this.params.checkpointInterval;
+  }
+
+  publishDue(now) {
+    if (!this.root.equals(this.checkpointRoot) && now >= this.nextCheckpointTime) this.replaceCheckpoint(this.nextCheckpointTime, now);
   }
 
   // `body` is a message that the registry accepted at the time `now`.
@@ -181,13 +192,17 @@ export class RegistryModel {
       this.append(change);
     } else if (op === OP_REGISTRY.applyBatch) {
       s.loadUint(64);
-      const { newRoot, leaves, k } = this.nextBatch(s.loadUint(8));
-      if (!newRoot.equals(s.loadBuffer(32))) throw new Error('the registry accepted a root that does not follow from its queue');
+      const k = s.loadUint(8);
+      const claimedRoot = s.loadBuffer(32);
+      const { newRoot, leaves } = this.nextBatch(k, s.loadAddress());
+      if (!newRoot.equals(claimedRoot)) throw new Error('the registry accepted a root that does not follow from its queue');
+      this.publishDue(now); // the root before this batch
       Object.assign(this, { leaves, root: newRoot, appliedCount: this.appliedCount + k });
+      if (!newRoot.equals(this.checkpointRoot) && now >= this.nextCheckpointTime) this.replaceCheckpoint(now, now);
     } else if (![OP_REGISTRY.publish, OP_ATTEST_REQUEST].includes(op)) {
       throw new Error('the registry accepted an unknown message');
     }
-    this.publish(now);
+    this.publishDue(now);
   }
 
   siblings(slotIndex) {
