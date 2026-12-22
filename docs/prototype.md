@@ -7,7 +7,7 @@ The prototype answers two questions:
 1. **How big is the spending circuit, and how long does proving take?** With a tree of depth 20, it has 1,374,780 constraints with SHA-256 tree nodes and 184,489 with Poseidon tree nodes. On a laptop, the Poseidon version takes 0.38 s for the witness and 0.36 s for the proof. The full-depth SHA-256 version was not proven.
 2. **How much gas does on-chain verification cost?** 101,230 gas, which is about a tenth of TON's limit of 1,000,000 gas per transaction. This does not depend on the tree.
 
-It contains a circuit, a reference implementation, a Groth16 verifier for TON and a small harness contract for measuring gas. It does not contain a wallet, a registry, an indexer or a user interface. [design.md](design.md) describes the full system.
+It contains a circuit, a reference implementation, a Groth16 verifier for TON and a small harness contract for measuring gas. The repository also contains the version 0 wallet contract, which [wallet.md](wallet.md) describes. It does not contain a real registry, an indexer or a user interface. [design.md](design.md) describes the full system.
 
 ## Run it
 
@@ -95,7 +95,7 @@ The gas covers reading the message, recomputing the public input and verifying t
 
 - Proving on a phone, or in a browser.
 - Proving the SHA-256 circuit at depth 2 or 20.
-- Gas of a real wallet: signature checks, storage, transfers, the registry round trip and forwarding fees.
+- The cost of a real registry. [wallet.md](wallet.md#measured-cost) reports the gas and fees of the wallet, measured with a mock registry that charges no fee.
 - Anything on testnet or mainnet.
 
 ## Byte layouts
@@ -115,7 +115,7 @@ A **tag** is the ASCII text, padded on the right with zero bytes to exactly 16 b
 - These are ordinary SHA-256 calls with the standard padding. The outputs are 32 bytes and are never shortened, except for `pubHash`.
 - `schemeId` is always 0 in this version: the key is a hash preimage.
 - `pubHash` is the 32-byte SHA-256 output read as an integer, with the top three bits set to zero. That leaves 253 bits, which is always below the BLS12-381 scalar field modulus. It is the only public input.
-- `paymentHash` is an opaque 32-byte value here. The prototype does not define how it is computed from a payment.
+- `paymentHash` is an opaque 32-byte value for the circuit and the harness. [wallet.md](wallet.md#paymenthash) defines how the wallet computes it from a payment.
 
 ### Merkle tree
 
@@ -220,7 +220,8 @@ This is a technical summary, not legal advice. The licences were read from each 
 | rapidsnark (optional) | 0.1.0 | LGPL-3.0 | No |
 | @noble/curves | 2.5.1 | MIT | Only the constants it generated |
 | @ton/core, @ton/crypto, @ton/sandbox, @ton/tolk-js | see `package.json` | MIT | No |
+| [Wallet V5](https://github.com/ton-blockchain/wallet-contract-v5) | `main` branch, read on 22 December 2026 | MIT | Yes. `checkOutList` in `contracts/wallet.tolk` is adapted from it. See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
 
-The generated verifier is mostly text from the GPL template of export-ton-verifier, and the package states no exception for generated code. The package also says that it contains code derived from snarkjs. Treat the verifier, and any contract compiled with it, as GPL-3.0-or-later. `contracts/harness.tolk` was written for this project but imports that verifier. The circuits likewise build on circomlib.
+The generated verifier is mostly text from the GPL template of export-ton-verifier, and the package states no exception for generated code. The package also says that it contains code derived from snarkjs. Treat the verifier, and any contract compiled with it, as GPL-3.0-or-later. `contracts/harness.tolk` and `contracts/wallet.tolk` were written for this project but import that verifier. The circuits likewise build on circomlib.
 
 Keeping the generated files out of git avoids publishing that code here. It does not remove the obligations for someone who distributes the compiled circuit or contract. This repository uses GPL-3.0 for that reason. A different licence may require replacing the verifier template and the circomlib circuits.

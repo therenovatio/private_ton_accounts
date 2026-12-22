@@ -9,13 +9,19 @@ import { toBigInt } from './paa.mjs';
 const OP_VERIFY_SPEND = 0x50414130;
 const repo = new URL('../../', import.meta.url);
 
-export async function compileHarness() {
+// `entrypoint` is a path from the repository root. `edit` lets a test change the
+// source before it is compiled.
+export async function compileTolk(entrypoint, edit = (source) => source) {
   const result = await runTolkCompiler({
-    entrypointFileName: 'contracts/harness.tolk',
-    fsReadCallback: (path) => readFileSync(new URL(path, repo), 'utf8'),
+    entrypointFileName: entrypoint,
+    fsReadCallback: (path) => edit(readFileSync(new URL(path, repo), 'utf8'), path),
   });
   if (result.status !== 'ok') throw new Error(result.message);
-  return { code: Cell.fromBase64(result.codeBoc64), version: await getTolkCompilerVersion() };
+  return Cell.fromBase64(result.codeBoc64);
+}
+
+export async function compileHarness() {
+  return { code: await compileTolk('contracts/harness.tolk'), version: await getTolkCompilerVersion() };
 }
 
 // Returns the points as buffers: pi_a and pi_c have 48 bytes, pi_b has 96.
@@ -24,18 +30,21 @@ export function compressProof(proof, publicSignals) {
   return groth16CompressProof({ ...proof, curve: 'bls12381' }, publicSignals);
 }
 
-export function verifyBody({ root, commitment, paymentHash }, { pi_a, pi_b, pi_c }) {
-  const proofCell = beginCell()
+export function proofToCell({ pi_a, pi_b, pi_c }) {
+  return beginCell()
     .storeBuffer(pi_a)
     .storeBuffer(pi_c)
     .storeRef(beginCell().storeBuffer(pi_b).endCell())
     .endCell();
+}
+
+export function verifyBody({ root, commitment, paymentHash }, points) {
   return beginCell()
     .storeUint(OP_VERIFY_SPEND, 32)
     .storeBuffer(root)
     .storeBuffer(commitment)
     .storeBuffer(paymentHash)
-    .storeRef(proofCell)
+    .storeRef(proofToCell(points))
     .endCell();
 }
 

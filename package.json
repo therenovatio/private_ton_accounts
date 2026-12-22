@@ -19,6 +19,7 @@
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
     "test:circuit": "node --test tests/circuit.test.mjs",
     "test:contract": "node --test tests/contract.test.mjs",
+    "test:wallet": "node --test tests/wallet.test.mjs",
     "measure": "node scripts/measure.mjs"
   },
   "dependencies": {

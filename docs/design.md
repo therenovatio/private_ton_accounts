@@ -24,10 +24,11 @@ How to read the numbers:
 8. [Post-quantum security: open TODO](#post-quantum-security-open-todo)
 9. [Security and privacy](#security-and-privacy)
 10. [TON limits that shape the design](#ton-limits-that-shape-the-design)
-11. [First version](#first-version)
-12. [Open questions](#open-questions)
-13. [Licences of the tools](#licences-of-the-tools)
-14. [Sources](#sources)
+11. [Comparison with Wallet V5](#comparison-with-wallet-v5)
+12. [First version](#first-version)
+13. [Open questions](#open-questions)
+14. [Licences of the tools](#licences-of-the-tools)
+15. [Sources](#sources)
 
 ## Terms
 
@@ -47,6 +48,7 @@ How to read the numbers:
 | Gas key | An ordinary Ed25519 key, one per wallet, that may only make the wallet pay for processing a message. |
 | Exit key | A hash-based key, one per wallet, that can take a wallet out of the Groth16 system. |
 | Sandbox | A local program that runs TON contracts without a network. |
+| Action list | The list of messages that a payment sends, in the format that TON's virtual machine uses for its output actions. |
 | GRAM | TON's native coin. |
 
 ## Origin and credit
@@ -109,7 +111,7 @@ No server can move money. Funds depend on the contracts, the proof system, its t
 
 | Component | Runs | Job | If it fails |
 | --- | --- | --- | --- |
-| Wallet contract | On-chain | Holds funds, checks proofs, blocks replays, sends payments | Funds are at risk, so it needs an audit |
+| Wallet contract | On-chain | Holds funds, checks proofs, blocks replays, sends the approved messages | Funds are at risk, so it needs an audit |
 | Policy registry | On-chain | Holds the current root, recent roots and the update queue. Confirms that a root is recent | Every wallet is affected. It has no admin and no upgrades, and it never holds user funds |
 | Prover | User's device | Creates the proofs from the user's secrets | The user cannot spend by proof until it works again |
 | Indexer | Any server | Rebuilds the tree from public registry transactions | Anyone can run another one from chain data |
@@ -126,7 +128,9 @@ No server can move money. Funds depend on the contracts, the proof system, its t
 | Hash inside the Merkle tree | Replaceable, and measured with SHA-256 first | The leaves are public, so anyone can rebuild the tree with another hash |
 | Policy signature | Knowledge of a secret whose hash is in the policy | See [below](#why-the-policy-key-is-a-hash-preimage) |
 | Public input | One hash of all public values | See [below](#one-public-input) |
-| Proof-system changes | Stored per wallet and changed only by that wallet's owner | A switch for the whole registry would give someone power over all funds |
+| Proof-system changes | Stored per wallet, and only that wallet's owner may ever change them. Version 0 cannot change them at all | A switch for the whole registry would give someone power over all funds |
+| Wallet contract | A new contract in Tolk that reuses the action-list format of Wallet V5. It is not compatible with Wallet V5 | See [Comparison with Wallet V5](#comparison-with-wallet-v5) |
+| Extensions | None. A proof cannot change the wallet code or the verifier either | An extension could move funds without a proof |
 
 ## Secrets and stored data
 
@@ -137,11 +141,11 @@ No server can move money. Funds depend on the contracts, the proof system, its t
 | Privacy secret | Deriving each wallet's salt and gas key | No. It stays the same for the life of the wallets |
 | Exit secret | Deriving each wallet's exit key | Not in version 0, because the exit key is part of the wallet address |
 
-The user must back up all four, together with the slot number. The policy salt must be backed up again after every policy change. Losing the signing secret or the policy salt blocks normal spending from every wallet, and then only the exit keys can recover the funds.
+The user must back up all four, together with the slot number. The policy salt must be backed up again after every policy change. Losing the signing secret or the policy salt blocks normal spending from every wallet, and then only the exit keys could recover the funds. **The exit path does not exist in version 0**, so in version 0 such a loss locks the funds.
 
 Values derived from the privacy secret and the exit secret must come from a hash-based key derivation function with a separate label for each purpose and wallet. Additive key derivation, where one public key can be computed from another, must not be used. It could link wallets, and one broken key could expose others.
 
-The exit secret can move funds without a proof. Keep it offline and apart from the other secrets.
+In the full design, the exit secret can move funds without a proof. Keep it offline and apart from the other secrets, even though version 0 cannot use it yet.
 
 ### Commitments
 
@@ -160,8 +164,10 @@ These hashes must never be shortened. The leaf and the wallet commitment are the
 
 | Contract | State |
 | --- | --- |
-| Wallet | Format version, wallet commitment, registry address, gas public key, gas counter, payment counter, proof-system id, verification-key hash, exit-key commitment, exit counter, flag for "Groth16 disabled" |
+| Wallet | Format version, wallet commitment, registry address, gas public key, gas counter, payment counter, proof-system id, verification-key hash, exit-key commitment, exit counter, flag for "Groth16 disabled". [wallet.md](wallet.md) gives the storage layout that version 0 uses |
 | Registry | Current tree root, recent checkpoints with expiry times, next free slot, start and end of the queue as two hashes, number of queued entries |
+
+The proof-system id, the verification-key hash, the exit-key commitment and the "Groth16 disabled" flag are reserved for the [post-quantum plan](#post-quantum-security-open-todo). Version 0 stores them in the initial data, but it has no exit path and rejects a message that asks for one.
 
 The wallet address is derived from its code and initial data, so it can receive funds before it is deployed. The sender must use a non-bounceable transfer, or the funds are returned. The initial data contains the exit-key commitment, which means that even funds received before deployment are covered by it. The user must be able to rebuild this initial data from the backup.
 
@@ -201,15 +207,21 @@ A public input must be smaller than the scalar order of BLS12-381, which is abou
 
 ### Payment hash
 
-The circuit treats `paymentHash` as an opaque 256-bit value. The wallet computes it on-chain from:
+The circuit treats `paymentHash` as an opaque 256-bit value. The wallet computes it on-chain. It is the TON cell representation hash, which is a SHA-256 hash, of one cell that holds:
 
-- the network id and the wallet address,
-- the payment counter and the expiry time,
-- the proof-system id and the verification-key hash,
+- a domain tag,
+- the network global id,
+- the wallet's own address,
+- the payment counter,
+- the expiry time (`valid_until`),
 - the kind of action, which is either a payment or a gas-key change,
-- the full list of transfers, or the new gas key.
+- the proof-system id,
+- the verification-key hash,
+- the minimum balance for this payment and a reference to the action list, or, for a gas-key change, the new gas key.
 
-A proof therefore cannot be reused for another wallet, network, payment or proof system.
+The exact bit layout is defined in [wallet.md](wallet.md). A proof therefore cannot be reused for another wallet, network, payment or proof system.
+
+The action list uses the format of TON's own output actions, as [Wallet V5](#comparison-with-wallet-v5) does. Every entry must be an action that sends a message, and there may be at most 255 entries. The messages themselves are not restricted: they can be GRAM transfers, jetton and NFT transfers, contract calls, or deployments that carry the new contract's initial code and data.
 
 ### Why the policy key is a hash preimage
 
@@ -249,7 +261,7 @@ The chosen flow is called **attested forward**. The payment data travels through
 
 **Path A: the wallet pays the gas**
 
-1. The app sends an external message, which is a message that arrives from outside the chain, to the wallet. It contains the payload (payment, root and proof), the gas counter, an expiry time and a gas-key signature over all of it.
+1. The app sends an external message, which is a message that arrives from outside the chain, to the wallet. It contains the payload (the action list with its minimum balance or the new gas key, the root and the proof), the gas counter, an expiry time and a gas-key signature over all of it.
 2. The wallet checks the signature, the gas counter, the expiry time and its minimum balance. This must fit into the 10,000 gas that TON grants before a contract agrees to pay.
 3. The wallet agrees to pay for gas, raises the gas counter, stores it and commits. Commit is the TVM instruction that keeps stored data even if a later step fails.
 4. The wallet sends the payload to the registry with a limited amount of GRAM for gas. It uses the ignore-errors send mode.
@@ -262,15 +274,16 @@ The chosen flow is called **attested forward**. The payment data travels through
 
 1. The registry checks that the root is recent. It adds the time of this check and forwards the payload to the wallet. It never holds the payment itself.
 2. The wallet checks that the message came from the registry address in its own state, and that the check is not too old.
-3. The wallet checks the payment counter, the expiry time and the message format, and that its balance covers the payment.
+3. The wallet checks the payment counter, the expiry time and the format of the message and of the action list. For a payment, its balance must be at least the minimum that the owner approved.
 4. The wallet recomputes the payment hash and `pubHash`, then verifies the proof. The attached GRAM pays for this. The wallet must not agree to pay from its own balance here.
-5. If the proof is valid, the wallet raises the payment counter, stores it, commits and sends the transfers with the ignore-errors mode. If the proof is invalid, nothing changes.
+5. If the proof is valid, the wallet raises the payment counter and either installs the action list or replaces the gas key. These are the last steps, with no commit in between, so the counter and the payment take effect together or not at all. If the proof is invalid, nothing changes.
 
 #### Rules that the contracts must follow
 
 - **Commit before anything that can fail.** On TON, agreeing to pay for gas does not save state. If a later step fails without a commit, the raised counter is lost, and the same external message can be delivered and charged again and again. In path A the counter is committed in an earlier transaction than the proof check. Any variant that verifies the proof directly in the external-message transaction must still commit the gas counter before the pairing check.
-- **Ignore send errors.** A commit alone is not enough. If sending fails, TON also discards the committed state. The ignore-errors mode (`+2`) prevents most of these cases, but not malformed messages. The wallet therefore checks the message format and its balance first.
-- **A skipped transfer uses up the counter.** With the ignore-errors mode, a transfer that cannot be sent is skipped, and the payment counter still goes up. The user then has to create a new proof. This is safer than leaving an old payment open for someone else to deliver later.
+- **Ignore send errors.** A commit alone is not enough. If sending fails, TON also discards the committed state. The ignore-errors mode (`+2`) prevents this. Since [global version 8](https://github.com/ton-blockchain/ton/blob/master/doc/GlobalVersions.md) it also covers malformed messages, which are skipped too. The wallet's own message to the registry uses `+2`, and so must every send mode in an action list. Wallet V5 requires this only for external requests. Here it applies to both paths, because the wallet cannot tell which path a forward came from. [wallet.md](wallet.md#action-list) lists the other checks on send modes.
+- **A skipped message uses up the counter.** With the ignore-errors mode, a message that cannot be sent is skipped, and the payment counter still goes up. The user then has to create a new proof. This is safer than leaving an old payment open for someone else to deliver later.
+- **Let the owner approve a minimum balance.** The payload is public, so a stranger can deliver it while the balance is low, for example while the forwarded value of path A is on its way. The wallet would then skip some of the messages and use up the counter. It therefore refuses a payment, without any change, while its balance is below the approved minimum. See [wallet.md](wallet.md#minimum-balance).
 - **An invalid proof must not change the payment counter.** Anyone can send a junk proof through path B. If that raised the payment counter, anyone could block the wallet.
 - **Sign everything.** The gas-key signature covers the proof too. Otherwise someone could copy the message, replace the proof and waste the gas counter.
 - **Send the forward as non-bounceable.** If the wallet rejects the payload, the leftover GRAM should stay in the wallet, so that the registry never has to handle returned money. A relayer that sends junk then loses its attached value. This rule is a proposal and has not been tested.
@@ -431,10 +444,10 @@ Rough estimates suggest that a hash-based proof would need several chained trans
 
 ### Measures that keep the question open
 
-1. **Per-wallet versions.** Each wallet stores a proof-system id and a verification-key hash. Both are part of the payment hash, so a proof for an old system is not accepted after a change. Only that wallet's owner can change them.
+1. **Per-wallet versions.** Each wallet stores a proof-system id and a verification-key hash. Both are part of the payment hash, so a proof for an old system is not accepted after a change. Only that wallet's owner may ever change them. Version 0 has no message that does so.
 2. **Long-lived hashes use SHA-256.** Leaves and wallet commitments do not depend on Groth16. A later registry can rebuild its tree from the same public leaves with another tree hash. [Zcash's ZIP 2005](https://zips.z.cash/zip-2005) follows a similar order: first make commitments safe, then choose the later proof system.
 3. **Policies carry a scheme id.** Another signature scheme can be added with a new circuit.
-4. **An exit key from day one.** Each wallet's initial data contains the commitment to its own hash-based exit key.
+4. **An exit key from day one.** Each wallet's initial data contains the commitment to its own hash-based exit key. The path that uses the key does not exist yet. A deployed version 0 wallet cannot gain it, because no message changes its code.
 5. **No shared switch.** Nobody can change the verifier for all wallets at once.
 6. **No shared quantum-safe key.** Every wallet has its own exit key.
 7. **No assumption of a single transaction.** A later proof may need several messages, so wallet interfaces should not assume that every proof system finishes in one step.
@@ -444,6 +457,8 @@ A new circuit for policy changes also needs a new registry, because the registry
 The verifier code must be stored in every wallet. The cheaper option of a shared on-chain library is closed: since TVM version 15, active on mainnet since 23 July 2026, ordinary accounts cannot publish libraries.
 
 ### Emergency exit
+
+**The exit path does not exist in version 0.** The wallet reserves the storage for it and rejects a message that asks for it, because the choice of the hash-based signature scheme is still open. This section describes the intended design.
 
 The exit key outranks Groth16, and its path never asks the registry. This matters because someone who can forge Groth16 proofs can also rewrite the registry.
 
@@ -494,7 +509,7 @@ The circuits, the trusted setup, the wallet and the registry are the most critic
 | --- | --- | --- |
 | The trusted setup is compromised | Proofs can be forged and funds stolen | A public ceremony with many independent participants before any real use. Version 0 does not have this |
 | A bug in a circuit, a contract or the generated verifier | Funds are stolen or locked | Independent audits. The status of any audit of the verifier generator is unknown |
-| A quantum computer breaks Groth16 | Every wallet that still accepts Groth16 can be emptied | The exit key, if used in time. Otherwise none in version 0 |
+| A quantum computer breaks Groth16 | Every wallet that still accepts Groth16 can be emptied | None in version 0. In the full design, the exit key, if used in time |
 | Someone inserts a false root into the registry | Users are locked out. With a leaked wallet salt, funds can be stolen | No admin, no upgrades, and root changes only with a valid batch proof |
 | The registry is not funded | It is frozen, then possibly deleted and reset | A rent reserve, open top-ups and a published state. See [above](#rent-reserve-a-fund-safety-requirement) |
 | The signing secret leaks | Together with the salts and the slot number, it lets a thief spend or change the policy. All of them are normally on the same device | A fast key change. A policy with several signers is planned for later |
@@ -509,7 +524,7 @@ The circuits, the trusted setup, the wallet and the registry are the most critic
 
 ### Properties to test before an audit
 
-1. No value leaves a wallet without a valid proof for exactly this network, wallet, counter, expiry time and list of transfers, or a valid exit signature. Gas costs of path A are the only exception.
+1. No value leaves a wallet without a valid proof for exactly this network, wallet, counter, expiry time and action list, or a valid exit signature. Gas costs of path A are the only exception. Version 0 has no exit path, so there only a proof counts.
 2. Each payment counter value is used at most once.
 3. Every accepted external message uses up its gas counter value, even if a later step fails.
 4. An invalid proof never changes the payment counter.
@@ -541,7 +556,7 @@ Live values come from the mainnet configuration on 22 December 2026. The verifie
 | Gas per block (live) | 10,000,000 | Large proofs would also use a noticeable part of a block |
 | Gas price (live) | About 66.67 nanoGRAM per gas, or about 0.067 GRAM for 1,000,000 gas | The [limits page](https://docs.ton.org/foundations/limits) still shows 400, so do not calculate fees from it |
 | External message size | 65,535 bytes | Enough for Groth16, but possibly not for a hash-based proof |
-| Any message | 8,192 cells and 2,097,152 bits | A longer transfer list still fits |
+| Any message | 8,192 cells and 2,097,152 bits | A long action list still fits |
 | Groth16 verifier, 1 public input | 104,594 gas (sandbox). The [upstream example](https://github.com/zk-examples/zk-ton-examples) records 104,472 | This is the case used here |
 | Groth16 verifier, 3 public inputs | 113,146 gas (sandbox) | More inputs would also fit |
 | Groth16 verifier, 81 public inputs | 938,623 gas (sandbox and upstream) | Close to the limit. With 86 inputs it runs out of gas |
@@ -560,6 +575,71 @@ The TON documentation still gives [88,665 and 857,057 gas](https://docs.ton.org/
 
 Poseidon would make the circuits much smaller. However, the constants in the common circomlib library belong to a different curve, BN254, and the code still compiles for BLS12-381 without a warning. The result would not be a reviewed hash function. Version 0 therefore starts with SHA-256. Poseidon is only a second variant, and only with trustworthy parameters made for BLS12-381. [prototype.md](prototype.md) reports which parameters were tried and what was measured.
 
+## Comparison with Wallet V5
+
+Wallet V5 (W5) is a standard wallet contract for TON. Its canonical repository is [ton-blockchain/wallet-contract-v5](https://github.com/ton-blockchain/wallet-contract-v5) (MIT licence), and [tonkeeper/w5](https://github.com/tonkeeper/w5) holds the same contract code with fewer comments. The owner of a W5 is whoever holds the Ed25519 key whose public half the wallet stores. The wallet of this design is a new contract. It reuses W5's way of passing a list of output actions, and it is not a W5 and not compatible with one.
+
+The statements about W5 come from reading [its contract source](https://github.com/ton-blockchain/wallet-contract-v5/blob/main/contracts/wallet_v5.fc) on 22 December 2026. The column for this design describes the version 0 wallet. [wallet.md](wallet.md) defines its messages and storage.
+
+| W5 capability | Version 0 wallet of this design | Status |
+| --- | --- | --- |
+| External message signed with the owner's Ed25519 key (opcode `0x7369676E`) | The gas key signs the external message, but it only authorises paying gas. Spending needs a proof | Covered differently |
+| Signed internal message (`0x73696E74`), which relayers use so that the owner needs no GRAM for gas | Path B: any sender pays the gas and the proof authorises the request. The format differs from W5 | Covered differently |
+| Extensions: any number of contracts can be added and removed | None | Deliberately left out |
+| Actions started by an extension (`0x6578746e`), authenticated only by the sender's address | None | Deliberately left out |
+| Up to 255 outgoing messages in one request | The same limit | Covered |
+| Any message, with its own body and initial code and data: jetton and NFT transfers, contract calls, deployments | The same messages, but fewer send modes. Modes `+16` and `+32`, and 64 together with 128, are refused | Covered |
+| Only actions that send a message are accepted. Changing the code, reserving funds and changing libraries are rejected | The same rule | Covered |
+| External requests must use the send mode flag `+2` (ignore errors). Internal and extension requests may use any mode | Every send mode must include `+2`, on both paths. The wallet cannot tell which path a forward came from | Covered differently |
+| Signature authentication can be switched off and on again, only by an extension, and never off while there is no extension | There is no owner signature to switch off. A "Groth16 disabled" flag is reserved for the exit key, which does not exist yet | Not in version 0 |
+| Replay protection with a sequence number and an expiry time. On the external path the new number is committed before the actions | A payment counter and a gas counter, both with expiry times. The gas counter is committed first | Covered differently |
+| A `wallet_id` that by convention encodes the network and a subwallet number | The network id and the wallet address are part of the payment hash. Each wallet has its own salt | Covered differently |
+| Storage: a signature flag, the sequence number, `wallet_id`, the public key and the dictionary of extensions | See [contract state](#contract-state). It holds no owner key and no list of other contracts | Covered differently |
+| Get-methods `is_signature_allowed`, `seqno`, `get_subwallet_id`, `get_public_key` and `get_extensions` | Wallet apps that expect these cannot use this wallet. [wallet.md](wallet.md) describes what it offers instead | Not in version 0 |
+| Plain deposits are accepted silently. Bounced messages and internal messages with a bad signature are ignored | See [wallet.md](wallet.md) for how incoming messages are handled | Covered differently |
+| Support in wallet apps and libraries (not checked for this document) | None | Not in version 0 |
+
+### What this design has that W5 lacks
+
+- The owner is hidden. A wallet stores a salted pointer to a policy and no public key of the owner.
+- One policy change in the registry changes the key of all of an owner's wallets.
+- A gas key that can pay for processing but cannot move funds to anyone.
+- A proof-system id and a verification-key hash in every wallet, which are part of each approval.
+- Reserved space for a hash-based exit key. The exit itself is not built.
+
+It also has costs that W5 does not have: a proof on the user's device, a shared registry, a trusted setup and an extra message through the registry for every payment.
+
+### Why W5 is not reused as it is
+
+1. The stored public key links wallets that share a key.
+2. The dictionary of extensions is public. It links wallets that share an extension address.
+3. An extension can move funds without a proof.
+4. An extension can add further extensions and switch signature authentication on again.
+5. An existing wallet keeps its history, which may already link it to its owner and to other wallets.
+
+Points 3 and 4 break the first of the [properties to test](#properties-to-test-before-an-audit).
+
+### The two options
+
+**Option (a): an extension of W5, with signatures switched off.** This was not designed in detail and nothing of it was prototyped.
+
+- It keeps an existing address and reuses W5's action format.
+- With signatures switched off, W5 rejects every signed request before it agrees to pay for gas. The W5 wallet therefore cannot receive the external message. The extension would have to accept external messages itself, pay the gas from its own balance and then send a message to the wallet. This adds one step, and two contracts must be funded and pay rent.
+- An extension used by one wallet only adds no link by itself. A shared extension links its wallets, or becomes one contract that controls all of them.
+- A bug that leaves no working extension locks the wallet.
+
+**Option (b): a new wallet that copies W5's action-list format, without general extensions.**
+
+- There is one contract. The proof is checked in the transaction that receives it, an external message can be the entry point and no owner key is visible.
+- It does not work with existing W5 tools or with relayers that expect the W5 format.
+
+**Option (b) was chosen**, because the purpose of this design is privacy and a single rule for spending. Option (a) remains possible later as an opt-in for people who would rather keep their address than have privacy.
+
+### What is lost
+
+- Existing wallet apps, libraries and W5 gasless relayers do not work with the new wallet without changes.
+- Owners of existing wallets must move their funds. The transfer publicly links the old wallet to the new one.
+
 ## First version
 
 The first version supports only the hash-preimage policy and runs in the sandbox and on testnet. The order puts the riskiest questions first.
@@ -567,7 +647,7 @@ The first version supports only the hash-preimage policy and runs in the sandbox
 1. Build the spending circuit with SHA-256, generate the Tolk verifier and measure both.
 2. Measure proof time and memory on ordinary phones, including a mid-range Android phone.
 3. Decide on the tree hash and the tree depth from these measurements.
-4. Build the wallet contract with both counters, both gas paths and a gas-key change. Test replays, invalid proofs and failed sends.
+4. Build the wallet contract ([wallet.md](wallet.md)) with the action list, both counters, both gas paths and a gas-key change. It has no extensions, and the post-quantum fields are reserved without an exit path. It is tested against a small mock registry. Test replays, invalid proofs and failed sends.
 5. Build the registry with registration, queue, checkpoints and rent reserve, together with the policy-change and batch circuits.
 6. Test whether a deleted contract can be deployed again with its original state.
 7. Choose and build the exit key, then test the emergency exit.
@@ -585,7 +665,11 @@ The first version supports only the hash-preimage policy and runs in the sandbox
 - [ ] **Deletion and redeployment.** Can a deleted registry or wallet really return with its original state?
 - [ ] **Full cost.** What do the gas and message fees of a complete payment and a complete registry update add up to?
 - [ ] **Gas key before first use.** Should the wallet store only a hash of its gas key until the first payment, to expose less to a quantum attacker?
-- [ ] **Existing wallets.** Can this work as an extension of Wallet V5, or does it need its own contract? A visible owner key would weaken the privacy.
+- [x] **Existing wallets.** Decided: the wallet is its own contract that reuses the action-list format of Wallet V5, without extensions. See [Comparison with Wallet V5](#comparison-with-wallet-v5).
+- [ ] **Relayers.** Can relayers built for W5 gasless payments support this wallet, and what would a shared request format look like?
+- [ ] **Extensions under the exit key.** Could a restricted form of extensions be added later, controlled only by the exit key, without linking wallets or weakening the spending rule?
+- [ ] **Wallet apps.** Which get-methods and which client support do wallet apps need to show and use this wallet?
+- [ ] **Extension-based variant.** Is an opt-in Wallet V5 extension worth designing for people who want to keep an address?
 
 ## Licences of the tools
 
@@ -619,7 +703,7 @@ Until this is settled, treat the generated verifier, and any contract that inclu
 - [State proofs](https://docs.ton.org/foundations/proofs/overview) and the [example code that was measured](https://github.com/tact-lang/dex)
 - [Limits on on-chain libraries](https://docs.ton.org/foundations/serialization/library)
 - [TVM version history](https://github.com/ton-blockchain/ton/blob/master/doc/GlobalVersions.md)
-- [Wallet V5 source](https://github.com/ton-blockchain/wallet-contract-v5/blob/main/contracts/wallet_v5.fc), which shows the commit and ignore-errors rules in use
+- [Wallet V5 source](https://github.com/ton-blockchain/wallet-contract-v5/blob/main/contracts/wallet_v5.fc), which shows the commit and ignore-errors rules in use and is the source of the action-list approach (MIT licence)
 
 ### Proofs and circuits
 
