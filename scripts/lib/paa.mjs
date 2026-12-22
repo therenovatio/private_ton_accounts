@@ -5,19 +5,19 @@ import { poseidonNode } from './poseidon.mjs';
 
 export const MASK_253 = (1n << 253n) - 1n;
 
-const sha256 = (...parts) => {
+export const sha256 = (...parts) => {
   const h = createHash('sha256');
   for (const p of parts) h.update(p);
   return h.digest();
 };
-const tag = (name) => {
+export const tag = (name) => {
   const b = Buffer.alloc(16);
   b.write(name, 'ascii');
   return b;
 };
 export const toBigInt = (buf) => BigInt('0x' + buf.toString('hex'));
 export const toBytes32 = (x) => Buffer.from(x.toString(16).padStart(64, '0'), 'hex');
-const bits = (buf) => [...buf].flatMap((byte) => [7, 6, 5, 4, 3, 2, 1, 0].map((i) => (byte >> i) & 1));
+export const bits = (buf) => [...buf].flatMap((byte) => [7, 6, 5, 4, 3, 2, 1, 0].map((i) => (byte >> i) & 1));
 
 function assert32(...bufs) {
   for (const b of bufs) if (b.length !== 32) throw new Error('expected 32 bytes');
@@ -64,7 +64,7 @@ export const nodeHashes = {
   },
 };
 
-const EMPTY_LEAF = Buffer.alloc(32);
+export const EMPTY_LEAF = Buffer.alloc(32);
 
 // Sparse Merkle tree. `leaves` maps slot index to a 32-byte leaf; every other
 // slot holds the all-zero leaf.

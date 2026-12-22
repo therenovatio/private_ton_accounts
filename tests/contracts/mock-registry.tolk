@@ -1,4 +1,4 @@
-// TEST ONLY. Stands in for the policy registry, which does not exist yet: it
+// TEST ONLY. Stands in for contracts/registry.tolk in the wallet tests: it
 // has a fixed set of recent roots, no tree, no queue, no fees and no rent rules.
 import "../../contracts/wallet-types"
 

@@ -139,7 +139,9 @@ const pay = (value, { to = recipient, body, mode = SendMode.PAY_GAS_SEPARATELY |
   return { mode, message };
 };
 
-const transfer = () => payment([pay('1')]);
+// Most tests switch the balance check off; the ones about minBalance pass a value.
+const unchecked = (messages) => payment(messages, 0n);
+const transfer = () => unchecked([pay('1')]);
 
 // Real proofs, each created once. `terms` is what the owner approves.
 const proofs = new Map();
@@ -251,7 +253,7 @@ test('a payment can carry a body, such as a jetton transfer', async () => {
   const body = beginCell()
     .storeUint(0x0f8a7ea5, 32).storeUint(7, 64).storeCoins(1234n).storeAddress(recipient)
     .storeAddress(world.wallet).storeBit(0).storeCoins(0).storeBit(0).endCell();
-  const action = payment([pay('0.05', { to: jettonWallet, body })]);
+  const action = unchecked([pay('0.05', { to: jettonWallet, body })]);
   const result = await world.pathB(await approved(world, { action }));
   await assertPaid(world, result, [{ to: jettonWallet, value: '0.05', body }]);
   report('path B, one jetton transfer', result);
@@ -261,7 +263,7 @@ test('a payment can hold several actions, including a deployment', async () => {
   const world = await createWorld();
   const init = { code: registryCode, data: beginCell().storeBit(0).endCell() };
   const deployed = contractAddress(0, init);
-  const action = payment([pay('0.1'), pay('0.2', { to: jettonWallet }), pay('0.3', { to: deployed, init })]);
+  const action = unchecked([pay('0.1'), pay('0.2', { to: jettonWallet }), pay('0.3', { to: deployed, init })]);
   const result = await world.pathB(await approved(world, { action }));
   await assertPaid(world, result, [{ value: '0.1' }, { to: jettonWallet, value: '0.2' }, { to: deployed, value: '0.3' }]);
   assert.equal((await world.chain.getContract(deployed)).accountState.type, 'active');
@@ -270,7 +272,7 @@ test('a payment can hold several actions, including a deployment', async () => {
 
 test('path A pays 255 actions, the maximum', async () => {
   const world = await createWorld();
-  const action = payment(Array.from({ length: 255 }, () => pay('0.001')));
+  const action = unchecked(Array.from({ length: 255 }, () => pay('0.001')));
   const payload = await approved(world, { action });
   const result = await world.external(world.request(payload, { forwardValue: toNano('0.5') }));
   await assertPaid(world, result, Array(255).fill({ value: '0.001' }));
@@ -279,7 +281,7 @@ test('path A pays 255 actions, the maximum', async () => {
 
 test('an empty action list sends nothing and cancels other approvals for its counter', async () => {
   const world = await createWorld();
-  const result = await world.pathB(await approved(world, { action: payment([]) }));
+  const result = await world.pathB(await approved(world, { action: unchecked([]) }));
   await assertPaid(world, result, []);
   assert.equal((await world.state()).paymentCounter, 1);
   const older = await approved(world, { action: transfer() });
@@ -295,7 +297,7 @@ test('a transfer that cannot be sent is skipped and uses up the payment counter'
 
 test('a malformed message is skipped too, and the other actions are sent', async () => {
   const world = await createWorld();
-  const action = payment([pay('0.1'), pay('0.1', { src: recipient }), pay('0.3')]); // a false source address
+  const action = unchecked([pay('0.1'), pay('0.1', { src: recipient }), pay('0.3')]); // a false source address
   const result = await world.pathB(await approved(world, { action }));
   assert.deepEqual([result.exitCode, result.actionCode, result.skipped], [0, 0, 1]);
   assert.deepEqual(result.sent.map((m) => m.info.value.coins), [toNano('0.1'), toNano('0.3')]);
@@ -304,7 +306,7 @@ test('a malformed message is skipped too, and the other actions are sent', async
 
 test('a message cell that cannot be read is skipped too', async () => {
   const world = await createWorld();
-  const action = payment([pay('0.1'), pay('0.1')]);
+  const action = unchecked([pay('0.1'), pay('0.1')]);
   // The last entry of the list gets an empty cell in the place of its message.
   const s = action.outList.beginParse();
   action.outList = beginCell().storeRef(s.loadRef()).storeBits(s.loadBits(40)).storeRef(Cell.EMPTY).endCell();
@@ -380,7 +382,7 @@ test('path A: an external message cannot be replayed', async () => {
 test('path A: a failing proof costs bounded gas, cannot be replayed and does not block the owner', async () => {
   const world = await createWorld();
   const before = await world.balance();
-  const junk = await withUnrelatedProof(world, { action: payment([pay('2')]) });
+  const junk = await withUnrelatedProof(world, { action: unchecked([pay('2')]) });
   const body = world.request(junk);
   const result = await world.external(body);
   assert.deepEqual([result.all[0].exitCode, result.exitCode], [0, EXIT.invalidProof]);
@@ -434,7 +436,7 @@ test('path A: the forwarded value comes back if the registry does not know the r
 
 test('path A: a stolen gas key cannot take the balance below the reserve or stop path B', async () => {
   const world = await createWorld({ balance: '0.35' });
-  const junk = await withUnrelatedProof(world, { action: payment([pay('0')]) });
+  const junk = await withUnrelatedProof(world, { action: unchecked([pay('0')]) });
   let gasCounter = 0;
   const attack = () => world.request(junk, { gasCounter, forwardValue: toNano('0.05') });
   for (; await world.balance() >= MIN_RESERVE + toNano('0.052'); gasCounter++) {
@@ -546,7 +548,7 @@ test('a proof replaces the gas key, and the old key stops working', async () => 
 
 test('a gas-key change keeps the gas counter', async () => {
   const world = await createWorld();
-  await world.external(world.request(await withUnrelatedProof(world, { action: payment([pay('2')]) })));
+  await world.external(world.request(await withUnrelatedProof(world, { action: unchecked([pay('2')]) })));
   await world.pathB(await approved(world, { action: gasKeyChange(newGasKey.publicKey) }));
   const { gasPublicKey, gasCounter } = await world.state();
   assert.deepEqual([gasPublicKey, gasCounter], [toBigInt(newGasKey.publicKey), 1]);
@@ -633,7 +635,7 @@ test('a proof is bound to the network', async () => {
 test('a proof is bound to the action list, the expiry time and the root', async () => {
   const world = await createWorld();
   const action = transfer();
-  const otherActions = await withUnrelatedProof(world, { action: payment([pay('1.1')]) });
+  const otherActions = await withUnrelatedProof(world, { action: unchecked([pay('1.1')]) });
   await assertRejected(world, EXIT.invalidProof, () => world.pathB(otherActions));
   const laterExpiry = await withUnrelatedProof(world, { action, validUntil: VALID_UNTIL + 1 });
   await assertRejected(world, EXIT.invalidProof, () => world.pathB(laterExpiry));
@@ -689,7 +691,7 @@ test('malformed proofs and payloads are refused', async () => {
 
 // These lists are refused before the proof is looked at.
 const raw = (...actions) => ({ minBalance: 0n, outList: beginCell().store(storeOutList(actions)).endCell() });
-const listOf = (...items) => payment(items);
+const listOf = (...items) => unchecked(items);
 const sendAction = { type: 'sendMsg', mode: 3, outMsg: pay('1').message };
 const entry = (build) => ({ minBalance: 0n, outList: build(beginCell()).endCell() });
 const sendEntry = (b, previous = Cell.EMPTY) =>

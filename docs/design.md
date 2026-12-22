@@ -4,7 +4,7 @@ Version 0, 22 December 2026.
 
 One hidden policy controls many TON wallets, and nothing on-chain states that they share an owner. The concept is Vitalik Buterin's, published for Ethereum on 22 December 2026. This document adapts it to TON.
 
-**This is an unaudited experiment. Do not use it to hold real funds.** The full system described here has not been built. [prototype.md](prototype.md) says which parts exist, how to run them, what the exact byte layouts are and what was measured.
+**This is an unaudited experiment. Do not use it to hold real funds.** The full system described here has not been built. The circuits, a wallet and a registry exist and run in a local sandbox. [prototype.md](prototype.md) covers the spending circuit, how to run everything and the measurements, [wallet.md](wallet.md) the wallet, and [registry.md](registry.md) the registry with its two circuits.
 
 How to read the numbers:
 
@@ -125,7 +125,7 @@ No server can move money. Funds depend on the contracts, the proof system, its t
 | Proof system | Groth16 on BLS12-381, circuits in Circom 2, snarkjs tools, a Tolk verifier generated from the verification key | TON's virtual machine (TVM) has instructions for this curve, and the tools exist today |
 | Trusted setup | Local and throwaway | Enough for development. It must never be used in production |
 | Hash for long-lived commitments | SHA-256 with domain tags and 256-bit salts | It stays usable after a change of proof system, and TVM computes it cheaply |
-| Hash inside the Merkle tree | Replaceable, and measured with SHA-256 first | The leaves are public, so anyone can rebuild the tree with another hash |
+| Hash inside the Merkle tree | Poseidon for the internal nodes, at depth 20. The leaves are SHA-256 | See [below](#sha-256-or-poseidon-inside-the-tree). The leaves are public, so a later registry can rebuild the tree with another hash |
 | Policy signature | Knowledge of a secret whose hash is in the policy | See [below](#why-the-policy-key-is-a-hash-preimage) |
 | Public input | One hash of all public values | See [below](#one-public-input) |
 | Proof-system changes | Stored per wallet, and only that wallet's owner may ever change them. Version 0 cannot change them at all | A switch for the whole registry would give someone power over all funds |
@@ -165,7 +165,7 @@ These hashes must never be shortened. The leaf and the wallet commitment are the
 | Contract | State |
 | --- | --- |
 | Wallet | Format version, wallet commitment, registry address, gas public key, gas counter, payment counter, proof-system id, verification-key hash, exit-key commitment, exit counter, flag for "Groth16 disabled". [wallet.md](wallet.md) gives the storage layout that version 0 uses |
-| Registry | Current tree root, recent checkpoints with expiry times, next free slot, start and end of the queue as two hashes, number of queued entries |
+| Registry | Current tree root, recent checkpoints with expiry times, next free slot, start and end of the queue as two hashes, one hash for each waiting entry, used approvals that have not expired, fixed parameters. [registry.md](registry.md#storage) gives the layout |
 
 The proof-system id, the verification-key hash, the exit-key commitment and the "Groth16 disabled" flag are reserved for the [post-quantum plan](#post-quantum-security-open-todo). Version 0 stores them in the initial data, but it has no exit path and rejects a message that asks for one.
 
@@ -173,7 +173,7 @@ The wallet address is derived from its code and initial data, so it can receive 
 
 ## What the proofs show
 
-Three circuits are needed: one for spending, one for approving a policy change and one for applying a batch of queued changes. [prototype.md](prototype.md) says which of them exist.
+Three circuits are needed: one for spending, one for approving a policy change and one for applying a batch of queued changes. All three exist. [prototype.md](prototype.md) defines the first one, and [registry.md](registry.md#circuits) the other two.
 
 ### Spending circuit
 
@@ -286,7 +286,7 @@ The chosen flow is called **attested forward**. The payment data travels through
 - **Let the owner approve a minimum balance.** The payload is public, so a stranger can deliver it while the balance is low, for example while the forwarded value of path A is on its way. The wallet would then skip some of the messages and use up the counter. It therefore refuses a payment, without any change, while its balance is below the approved minimum. See [wallet.md](wallet.md#minimum-balance).
 - **An invalid proof must not change the payment counter.** Anyone can send a junk proof through path B. If that raised the payment counter, anyone could block the wallet.
 - **Sign everything.** The gas-key signature covers the proof too. Otherwise someone could copy the message, replace the proof and waste the gas counter.
-- **Send the forward as non-bounceable.** If the wallet rejects the payload, the leftover GRAM should stay in the wallet, so that the registry never has to handle returned money. A relayer that sends junk then loses its attached value. This rule is a proposal and has not been tested.
+- **Send the forward as non-bounceable.** If the wallet rejects the payload, the leftover GRAM should stay in the wallet, so that the registry never has to handle returned money. A relayer that sends junk then loses its attached value.
 
 #### Two counters and a replaceable gas key
 
@@ -314,16 +314,24 @@ The state proof remains interesting as an optional part that can be replaced lat
 1. The app creates a new policy with a new salt and backs it up.
 2. The device proves that the current policy approves replacing the old leaf with the new leaf in this slot.
 3. The registry verifies this proof and adds the change to its queue.
-4. A batch prover applies the queue, and the registry publishes a new checkpoint.
+4. A batch prover applies the queue. The registry publishes the new root as a checkpoint with the first message that arrives after the checkpoint interval has passed. The owner's app should send that message itself.
 5. The old checkpoint expires after a short grace period. From then on, every wallet accepts only the new key.
 
-The user makes one change for all wallets. The old key keeps working until step 5 is complete. The total delay is the sum of the queue, the batch proof, the checkpoint interval and the grace period.
+The user makes one change for all wallets. The old key keeps working until step 5 is complete. The total delay is the sum of these parts:
+
+- the wait in the queue and the batch proof,
+- the rest of the checkpoint interval,
+- the time until a message arrives that publishes the new root,
+- the grace period,
+- at most the time for which a wallet accepts a registry check, which is 600 seconds in version 0. This part only counts if the message from the registry to the wallet is delayed.
+
+The third part has no upper limit if nobody sends a message, and then a thief can use the old key all that time. See [registry.md](registry.md#checkpoints).
 
 If a thief has the old secrets, the first change in the queue wins. The owner must act quickly.
 
 ## The registry
 
-The registry has no admin and no upgrades. The original draft had four gaps that must be closed before it can be built: no rule for registering a leaf, updates that invalidate each other, no protection against spam and no protection against running out of rent.
+The registry has no admin and no upgrades. The original draft had four gaps: no rule for registering a leaf, updates that invalidate each other, no protection against spam and no protection against running out of rent. This section explains how each was closed. A version 0 registry has been built this way. [registry.md](registry.md) defines its storage, messages, limits and exit codes.
 
 ### Registering a leaf
 
@@ -344,18 +352,24 @@ In the original draft, each update proof referred to the exact current root. Eve
 
 The revised registry separates approval from application:
 
-1. **Approval.** The user proves that the current policy approves "slot `s`: old leaf to new leaf" under any recent checkpoint. The approved message also covers the network, the registry address, an expiry time and the proof-system id. The leaves are public, and the policy stays hidden.
-2. **Queue.** The registry verifies the approval and adds the entry to a chain of hashes. This chain has a constant size in storage, however long the queue is. The entries themselves can be read from the registry's transactions.
-3. **Batch proof.** Anyone may submit a proof that moves the root forward over the next entries of the queue, in order. The batch circuit skips an entry if its old leaf no longer matches the tree.
+1. **Approval.** The user proves knowledge of the policy behind the old leaf, and that it approves "slot `s`: old leaf to new leaf". The approved message also covers the network, the registry address, an expiry time and the proof-system id. The leaves are public, and the policy stays hidden.
+2. **Queue.** The registry verifies the approval and adds the entry to a chain of hashes. It stores one hash for each entry that waits. The entries themselves can be read from the registry's transactions.
+3. **Batch proof.** Anyone may submit a proof that moves the root forward over the next entries of the queue, in order. The batch circuit skips an entry if its old leaf does not match the tree.
 4. **Reward.** The batch prover receives part of the fees that the entries paid.
 
-Adding an entry no longer changes the root, so it cannot invalidate other users' approvals. Because every new policy uses a new salt, an old approval does not match again later.
+**The approval names no root.** An earlier version of this design required an approval under a recent checkpoint, which means a proof that the old leaf is in the tree. That check is not needed at this point: the batch circuit looks at the slot anyway, and it skips an entry that does not fit. Without a root, an approval cannot become invalid because of other users or because a checkpoint expires, and its circuit is smaller. The price is that the registry also accepts entries that will be skipped. Their sender pays the full fee for them.
+
+**One hash for each waiting entry.** An earlier version stored only the start and the end of the chain. Then every new entry would have changed the end of the chain, and a batch proof that was being created would have become invalid. The registry now remembers the hash after each waiting entry until a batch has processed it. The number of waiting entries is limited.
+
+**An approval works once.** An old approval would match again if a slot returned to an earlier leaf. New salts prevent this, but the registry cannot check that they are new. It therefore remembers each used approval until it expires, and it limits how far away the expiry time may be. See [registry.md](registry.md#replayed-approvals).
+
+Adding an entry does not change the root, so it cannot invalidate other users' approvals or a batch proof for earlier entries.
 
 What this does not solve:
 
-- Two batch provers can work on the same entries, and then only one is paid.
-- An attacker can still fill the queue, so a key change may have to wait behind paid spam. The effect depends on the fee, the batch size and the proving speed. None of these has been measured.
-- With SHA-256 inside the tree, a batch proof is large. SHA-256 of two 256-bit values takes 59,281 constraints, so one path of 32 levels takes about 1.9 million (estimate). Each update needs two such paths.
+- Two batch provers can work on the same entries, and then only one is paid. A batch proof also does not name its prover, so someone who copies it can take the reward.
+- An attacker can still fill the queue, so a key change may have to wait behind paid spam. The effect depends on the fee, the batch size and the proving speed. With the setup used here, only 2 entries fit into one batch, and one proof takes about 1 second on a laptop. [registry.md](registry.md#batch-size) says what larger batches would need.
+- Batches are small because of the queue, not because of the tree. With Poseidon in the tree, the two paths of one entry take about 10,000 constraints. The SHA-256 chain takes about 59,000 for each entry.
 
 ### Checkpoints based on time
 
@@ -364,13 +378,13 @@ Wallets accept roots called checkpoints. If the registry kept, for example, the 
 - The registry publishes at most one checkpoint per interval, for example every 30 to 60 seconds. Nothing on TON runs by itself, so the next incoming message triggers it.
 - The current checkpoint never expires.
 - When a checkpoint is replaced, it gets an expiry time: now plus the grace period.
-- The list has a fixed size that covers the grace period divided by the interval, plus a margin. A valid checkpoint is therefore never pushed out.
+- Expired checkpoints are removed when a new one is published. Because of the interval, the list never holds more unexpired ones than the grace period divided by the interval, rounded up. A valid checkpoint is therefore never pushed out.
 
-The grace period must be longer than the time needed to create and deliver a proof. A longer period also gives a thief with an old key more time.
+The grace period must be longer than the time needed to create and deliver a proof. A longer period also gives a thief with an old key more time. It starts when the replacement is published, not when it was due, so a quiet registry gives that thief more time too.
 
 ### Spam and fees
 
-- Each registration and update pays a flat fee. It covers gas, a share of the registry's rent and the reward of the batch prover, with a margin on top.
+- Each registration and update pays a flat fee. It covers a share of the registry's rent and the reward of the batch prover, with a margin on top. The sender pays the gas in addition to the fee, so that a higher gas price cannot make the fee too small.
 - The tree has a fixed depth and slots are never reused. The registration fee must make it expensive to use up all slots.
 - Every forwarded payment leaves a small contribution for the registry's rent.
 
@@ -385,20 +399,22 @@ TON contracts pay rent for their storage. Two limits apply to unpaid rent:
 | More than 0.1 GRAM | The account is frozen and cannot run. No wallet can use the registry until someone restores it with the correct state and funds |
 | More than 1 GRAM, with a zero balance | A frozen account is **deleted** |
 
-**Unverified, and to be tested:** a deleted registry might be deployable again at the same address with its original, empty state. If so:
+**Confirmed in the sandbox:** a deleted registry can be deployed again at the same address with its original, empty state. The tests in `tests/registry.test.mjs` and `tests/e2e.test.mjs` show what follows:
 
-- Anyone could register leaves in slots that wallets already point to. The owners would lose the normal way to spend.
-- An attacker who also knows a wallet's salt could spend from it, because the spending circuit needs the salt but would now accept the attacker's own policy. A leak of the privacy secret alone would then be enough to steal funds.
+- Anyone can register leaves in slots that wallets already point to. The owners lose the normal way to spend.
+- An attacker who also knows a wallet's salt can spend from it, because the spending circuit needs the salt but now accepts the attacker's own policy. A leak of the privacy secret alone is then enough to steal funds.
 
-A deleted wallet has a similar problem. Its counters would restart, so payments that have not expired could be replayed, and a one-time exit key could be used twice.
+A deleted wallet has a similar problem. Its counters restart, and a payment that has not expired can be made a second time. This was confirmed too. A one-time exit key could also be used twice.
+
+The tests use a rent price 100 times higher than the live one, so that the debt grows large enough before the clock of the sandbox ends. A frozen registry, which is not deleted yet, can only be restored with its last state.
 
 The requirements are:
 
 - The registry keeps a rent reserve for several years and never spends it on gas, replies or rewards.
 - Anyone can add GRAM to the reserve.
-- The full state is published, so that anyone can restore a frozen registry.
+- The full state is public, so that anyone can restore a frozen registry. In version 0 this works only while the state fits into one message, which means up to about 4,000 entries in its two lists together. See [registry.md](registry.md#freezing-and-deletion).
 - Each wallet keeps its own minimum reserve.
-- A sandbox test covers freezing, deletion and deploying again before any use with value.
+- A sandbox test covers freezing, deletion and deploying again. This test exists.
 
 ## Post-quantum security: open TODO
 
@@ -518,7 +534,7 @@ The circuits, the trusted setup, the wallet and the registry are the most critic
 | A gas key leaks | Gas is wasted down to the minimum balance | Separate counters, limited gas per message and a gas-key change by proof |
 | Junk proofs are sent | Gas is wasted | In path A only the gas key can cause a cost. In path B the sender pays |
 | A failing external message is replayed | The wallet pays again and again | Commit the gas counter first, and use the ignore-errors mode |
-| An old checkpoint is still accepted | A replaced key works until the checkpoint expires | A short grace period |
+| An old checkpoint is still accepted | A replaced key works until the checkpoint expires | A short grace period, and an app that publishes the new root as soon as it is due |
 | The update queue is flooded | Key changes are delayed | Fees and open batch proving. Not fully solved |
 | All indexers are offline | Users cannot build new proofs | Anyone can rebuild the tree from chain data |
 
@@ -573,7 +589,11 @@ The TON documentation still gives [88,665 and 857,057 gas](https://docs.ton.org/
 | SHA-256 | 59,281 | About 389 to 559 gas per tree level (sandbox) |
 | Poseidon | 240 | About 54,000 gas (sandbox, a simplified stand-in, not real Poseidon) |
 
-Poseidon would make the circuits much smaller. However, the constants in the common circomlib library belong to a different curve, BN254, and the code still compiles for BLS12-381 without a warning. The result would not be a reviewed hash function. Version 0 therefore starts with SHA-256. Poseidon is only a second variant, and only with trustworthy parameters made for BLS12-381. [prototype.md](prototype.md) reports which parameters were tried and what was measured.
+Poseidon would make the circuits much smaller. However, the constants in the common circomlib library belong to a different curve, BN254, and the code still compiles for BLS12-381 without a warning. The result would not be a reviewed hash function. Poseidon is therefore only acceptable with trustworthy parameters made for BLS12-381. [prototype.md](prototype.md#design-notes) describes the ones that this project uses.
+
+Both variants of the spending circuit were built and measured at depth 20. It has 1,374,780 constraints with SHA-256 nodes and 184,489 with Poseidon nodes. The first would need a trusted setup eight times larger.
+
+**Version 0 uses SHA-256 for the commitments and leaves, and Poseidon for the internal nodes of the tree.** The registry and its batch circuit work only with this tree. The variant with SHA-256 nodes remains in the repository as a measurement that was not chosen. No contract hashes the tree on-chain, so the high gas cost of Poseidon does not matter.
 
 ## Comparison with Wallet V5
 
@@ -646,10 +666,10 @@ The first version supports only the hash-preimage policy and runs in the sandbox
 
 1. Build the spending circuit with SHA-256, generate the Tolk verifier and measure both.
 2. Measure proof time and memory on ordinary phones, including a mid-range Android phone.
-3. Decide on the tree hash and the tree depth from these measurements.
-4. Build the wallet contract ([wallet.md](wallet.md)) with the action list, both counters, both gas paths and a gas-key change. It has no extensions, and the post-quantum fields are reserved without an exit path. It is tested against a small mock registry. Test replays, invalid proofs and failed sends.
-5. Build the registry with registration, queue, checkpoints and rent reserve, together with the policy-change and batch circuits.
-6. Test whether a deleted contract can be deployed again with its original state.
+3. Decide on the tree hash and the tree depth from these measurements. Version 0 uses Poseidon nodes and depth 20, decided from measurements on a laptop.
+4. Build the wallet contract ([wallet.md](wallet.md)) with the action list, both counters, both gas paths and a gas-key change. It has no extensions, and the post-quantum fields are reserved without an exit path. It is tested against a small mock registry and against the real one. Test replays, invalid proofs and failed sends.
+5. Build the registry ([registry.md](registry.md)) with registration, queue, checkpoints and rent reserve, together with the policy-change and batch circuits.
+6. Test whether a deleted contract can be deployed again with its original state. It can.
 7. Choose and build the exit key, then test the emergency exit.
 8. Build the open-source indexer, batch prover and a simple client, then run the whole system on testnet.
 9. Before any use with real funds: independent audits, a public setup ceremony and a decision on the post-quantum TODO.
@@ -659,11 +679,14 @@ The first version supports only the hash-preimage policy and runs in the sandbox
 - [ ] **Phone proving time.** How long does a proof take on a mid-range phone, and how much memory does it need? No published benchmark for BLS12-381 on phones was found. The rapidsnark prover has offered BLS12-381 since version 0.1.0, released on 14 December 2026.
 - [ ] **Exit-key scheme.** Which hash-based scheme is safe with backups and several devices? One-time keys are cheap but must never be reused. SLH-DSA-SHA2-128s has no such state but costs about 827,000 gas.
 - [ ] **Hardware-wallet signing.** Which policy scheme could keep the key off the proving device? The Ledger TON app supports only Ed25519, which is very large inside a circuit. Other vendors were not checked.
-- [ ] **Registry parameters.** Which fee, batch size, checkpoint interval and grace period keep key changes fast during a spam attack? Should emergency key changes have their own lane?
+- [ ] **Registry parameters.** Which fee, batch size, checkpoint interval and grace period keep key changes fast during a spam attack? Should emergency key changes have their own lane? [registry.md](registry.md#parameters) has example values, but no attack has been simulated.
+- [ ] **Start of the grace period.** Should it start when the new root was due instead of when it was published? That would limit how long an old key works in a quiet registry. In return, a payment made under the last published root could be refused without warning.
+- [ ] **Larger batches.** Is a larger setup, or another way to bind the queue, worth it? See [registry.md](registry.md#batch-size).
+- [ ] **Reward of the batch prover.** Should the batch proof name the receiver of the reward, so that nobody can take it with a copied proof?
 - [ ] **Hard-fork coverage.** Would TON Core's hard-fork plan cover custom contracts such as this wallet? This needs a direct question to TON Core.
 - [ ] **Licence of the generated verifier.** Does the GPL apply to it? See [below](#licences-of-the-tools).
-- [ ] **Deletion and redeployment.** Can a deleted registry or wallet really return with its original state?
-- [ ] **Full cost.** What do the gas and message fees of a complete payment and a complete registry update add up to?
+- [x] **Deletion and redeployment.** Yes, in the sandbox both return with their original state. See [Rent reserve](#rent-reserve-a-fund-safety-requirement).
+- [x] **Full cost.** In the sandbox at live prices, a payment on path A costs about 0.0093 GRAM on top of the amount. A policy change costs its fee plus about 0.008 GRAM. See [registry.md](registry.md#measured-gas). Nothing was measured on testnet or mainnet.
 - [ ] **Gas key before first use.** Should the wallet store only a hash of its gas key until the first payment, to expose less to a quantum attacker?
 - [x] **Existing wallets.** Decided: the wallet is its own contract that reuses the action-list format of Wallet V5, without extensions. See [Comparison with Wallet V5](#comparison-with-wallet-v5).
 - [ ] **Relayers.** Can relayers built for W5 gasless payments support this wallet, and what would a shared request format look like?

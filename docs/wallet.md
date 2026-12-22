@@ -25,7 +25,7 @@ This document describes `contracts/wallet.tolk`: what it stores, which messages 
 
 - The wallet pays when it receives a valid zero-knowledge proof. No owner key is visible on-chain.
 - **There is no emergency exit.** The storage has room for an exit key, but the contract has no code that uses it. If Groth16 breaks, or if the owner loses the signing secret, the wallet salt or the policy salt, the funds cannot be recovered. The contract also cannot be upgraded, so a wallet that is deployed today can never gain an exit.
-- **There is no real registry yet.** The tests use a small mock contract with a fixed set of roots.
+- **The registry is an experiment too.** [registry.md](registry.md) describes it. Most wallet tests use a small mock contract with a fixed set of roots. `tests/e2e.test.mjs` runs the wallet with the real registry.
 - The verification key comes from a throwaway local setup. Whoever ran that setup could forge proofs.
 - The contract has no extensions, and no message can change its code, its verifier or its registry address.
 - **It is not Wallet V5 (W5) and is not compatible with it.** It reuses W5's idea of sending a ready-made action list, and `checkOutList` is adapted from `verify_c5_actions` in the [W5 source](https://github.com/ton-blockchain/wallet-contract-v5) (MIT licence, see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)).
@@ -37,6 +37,7 @@ This document describes `contracts/wallet.tolk`: what it stores, which messages 
 | `scripts/lib/wallet.mjs` | The same layouts in JavaScript, for clients and tests |
 | `tests/wallet.test.mjs` | Tests with real proofs. Run them with `npm run test:wallet` or `npm test` |
 | `tests/contracts/mock-registry.tolk` | The mock registry, for tests only |
+| `tests/e2e.test.mjs` | Tests with the real registry. Run them with `npm run test:e2e` |
 
 ## Terms
 
@@ -350,7 +351,7 @@ Invariant 9 depends on a correct registry. The registry receives the forwarded v
 
 ## Measured cost
 
-These numbers come from the local sandbox with the versions listed in [prototype.md](prototype.md#measurements). The sandbox's gas and message prices matched the mainnet configuration on 22 December 2026. The mock registry charges no fee, so a real registry will add cost. `npm run test:wallet` prints the numbers again.
+These numbers come from the local sandbox with the versions listed in [prototype.md](prototype.md#measurements). The sandbox's gas and message prices matched the mainnet configuration on 22 December 2026. The mock registry charges no fee. With the [real registry](registry.md#measured-gas) and its example fee, path A with one transfer costs 0.0093 GRAM. The figure of 0.0097 GRAM below is not directly comparable, because it includes the deployment of the wallet. `npm run test:wallet` prints the numbers again.
 
 | Case | Gas in the wallet |
 | --- | ---: |
@@ -390,13 +391,13 @@ These are the places where [design.md](design.md) left a choice open, or where t
 ## Known gaps
 
 - **No exit, no upgrade.** See [Status](#status).
-- **An emptied wallet can be deleted in the end.** If a wallet cannot pay its storage rent for a long time, TON freezes it and may later delete it. After a new deployment its counters would start at 0. Use short expiry times, and keep the reserve in the wallet. This case has not been tested.
+- **An emptied wallet can be deleted in the end.** If a wallet cannot pay its storage rent for a long time, TON freezes it and may later delete it. After a new deployment its counters start at 0, and a payment that has not expired can be made again. A sandbox test confirms this. Use short expiry times, and keep the reserve in the wallet.
 - **Anyone can deliver an approved payment.** The payload is public as soon as it is sent. Another person can deliver it earlier, or with less value attached. The approved `minBalance` protects against a delivery at a moment when the balance is too low. If a client sets it to 0 or too low, a stranger can still cause a payment that is only partly made and uses up the counter. The amount that a message in mode 64 carries is never protected. A payment should therefore not depend on value that a relayer promises to attach.
 - **A stolen gas key wastes gas.** It can use up everything above the reserve in fees. A single message with a large junk payload cost the wallet 0.216 GRAM in a sandbox run, and there is no limit on how many messages the key can send. At that rate, 100 GRAM would last for about 460 messages (an estimate). The remedy is a gas-key change through path B.
 - **Payments go one at a time.** Each proof names the next payment counter, so two payments cannot wait side by side. One payment can hold up to 255 messages.
 - **The wallet trusts the registry address completely.** A wrong address in the initial data locks the funds. So does a wrong `proofSystemId` or a wrong `walletCommitment`.
 - **The commit is tested on a modified copy.** No known input makes the code after the commit in path A stop with an error. The test for the commit therefore uses a copy of the contract with an added failure. A forward that cannot be sent is a different case, and it is tested on the real contract.
-- **Not tested:** testnet or mainnet, a real registry, congestion, freezing and deletion, and very large messages near TON's limits.
+- **Not tested:** testnet or mainnet, congestion, and very large messages near TON's limits.
 - **Wallets on the masterchain are only partly tested.** The contract works in any workchain and uses the gas price of its own workchain for the reserve, which is tested. Complete payments were only tested in workchain 0.
 - **The verification key is compiled into the code.** Every new setup gives a new code and new addresses.
 - The generated verifier is GPL template code and is not in this repository. The compiled wallet contains it. See [Licences](prototype.md#licences).

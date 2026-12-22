@@ -7,7 +7,7 @@ The prototype answers two questions:
 1. **How big is the spending circuit, and how long does proving take?** With a tree of depth 20, it has 1,374,780 constraints with SHA-256 tree nodes and 184,489 with Poseidon tree nodes. On a laptop, the Poseidon version takes 0.38 s for the witness and 0.36 s for the proof. The full-depth SHA-256 version was not proven.
 2. **How much gas does on-chain verification cost?** 101,230 gas, which is about a tenth of TON's limit of 1,000,000 gas per transaction. This does not depend on the tree.
 
-It contains a circuit, a reference implementation, a Groth16 verifier for TON and a small harness contract for measuring gas. The repository also contains the version 0 wallet contract, which [wallet.md](wallet.md) describes. It does not contain a real registry, an indexer or a user interface. [design.md](design.md) describes the full system.
+It contains a circuit, a reference implementation, a Groth16 verifier for TON and a small harness contract for measuring gas. The repository also contains the version 0 wallet contract, which [wallet.md](wallet.md) describes, and the version 0 registry with its two circuits, which [registry.md](registry.md) describes. It does not contain an indexer, a batch prover service or a user interface. [design.md](design.md) describes the full system.
 
 ## Run it
 
@@ -19,10 +19,10 @@ You need:
 
 ```bash
 npm ci --ignore-scripts
-npm run build              # compile all five circuits, about 1.5 minutes
+npm run build              # compile all seven circuits, about 2 minutes
 npm run test:circuit       # no trusted setup needed, about 1.5 minutes
 npm run setup              # throwaway setup for poseidon_d20, about 30 minutes, once
-npm test                   # all tests, including the contract test
+npm test                   # all tests, including those of the wallet and the registry
 npm run fetch-rapidsnark   # optional: faster prover, checksum verified
 npm run setup -- sha256_d1 # optional: reuses the first setup, about 1.5 minutes
 npm run measure            # all numbers in this document except memory use
@@ -43,6 +43,10 @@ npm run export-verifier -- poseidon_d20  # write the Tolk verifier
 | `sha256_d1` | SHA-256 | 1 | Largest SHA-256 tree that fits the same 2^18 setup as `poseidon_d20` |
 | `sha256_d2`, `poseidon_d2` | each | 2 | Fast tests |
 | `sha256_d20`, `poseidon_d20` | each | 20 | Full size, about one million slots |
+
+The commands also accept `approval` and `batch_d20_n2`, the circuits of the [registry](registry.md#circuits).
+
+**A changed circuit needs a new setup.** The keys belong to the exact constraints that they were made from. The old keys would still accept proofs that a fixed circuit forbids. The setup therefore records a hash of the constraints. The tests and `npm run export-verifier` repeat the second part of the setup if the circuit has changed. New keys also mean a new verifier, and therefore a new wallet or a new [registry](registry.md#circuits). Contracts that are already deployed keep the old one.
 
 All generated files go to `build/`, which git ignores. This includes the verifier contract, because it depends on the random local setup and contains GPL template code (see [Licences](#licences)).
 
@@ -95,7 +99,6 @@ The gas covers reading the message, recomputing the public input and verifying t
 
 - Proving on a phone, or in a browser.
 - Proving the SHA-256 circuit at depth 2 or 20.
-- The cost of a real registry. [wallet.md](wallet.md#measured-cost) reports the gas and fees of the wallet, measured with a mock registry that charges no fee.
 - Anything on testnet or mainnet.
 
 ## Byte layouts
@@ -215,13 +218,13 @@ This is a technical summary, not legal advice. The licences were read from each 
 | --- | --- | --- | --- |
 | export-ton-verifier | 3.1.0 | GPL-3.0-or-later | No. Its output is written to `build/` |
 | circom | 2.2.3 | GPL-3.0 | No |
-| circomlib | 2.0.5 | npm package: GPL-3.0. Its repository changed to LGPL-3.0 in January 2025, after this release | No, but the circuits include its SHA-256 and `Num2Bits` templates |
+| circomlib | 2.0.5 | npm package: GPL-3.0. Its repository changed to LGPL-3.0 in January 2025, after this release | No, but the circuits include its SHA-256, `Num2Bits` and comparator templates |
 | snarkjs, r1csfile | 0.8.1, 0.0.49 | GPL-3.0 | No |
 | rapidsnark (optional) | 0.1.0 | LGPL-3.0 | No |
 | @noble/curves | 2.5.1 | MIT | Only the constants it generated |
 | @ton/core, @ton/crypto, @ton/sandbox, @ton/tolk-js | see `package.json` | MIT | No |
 | [Wallet V5](https://github.com/ton-blockchain/wallet-contract-v5) | `main` branch, read on 22 December 2026 | MIT | Yes. `checkOutList` in `contracts/wallet.tolk` is adapted from it. See [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) |
 
-The generated verifier is mostly text from the GPL template of export-ton-verifier, and the package states no exception for generated code. The package also says that it contains code derived from snarkjs. Treat the verifier, and any contract compiled with it, as GPL-3.0-or-later. `contracts/harness.tolk` and `contracts/wallet.tolk` were written for this project but import that verifier. The circuits likewise build on circomlib.
+The generated verifier is mostly text from the GPL template of export-ton-verifier, and the package states no exception for generated code. The package also says that it contains code derived from snarkjs. Treat the verifier, and any contract compiled with it, as GPL-3.0-or-later. `contracts/harness.tolk`, `contracts/wallet.tolk` and `contracts/registry.tolk` were written for this project but import such verifiers. The circuits likewise build on circomlib.
 
 Keeping the generated files out of git avoids publishing that code here. It does not remove the obligations for someone who distributes the compiled circuit or contract. This repository uses GPL-3.0 for that reason. A different licence may require replacing the verifier template and the circomlib circuits.

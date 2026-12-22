@@ -48,10 +48,13 @@ export function walletData(w) {
 // An action is { outList: Cell, minBalance: bigint } or { newGasPublicKey: Buffer }.
 // `minBalance` should cover all messages and their fees, see docs/wallet.md. With
 // 0 the wallet does not check its balance and skips what it cannot afford.
-export const payment = (messages, minBalance = 0n) => ({
-  minBalance,
-  outList: beginCell().store(storeOutList(messages.map(({ mode, message }) => ({ type: 'sendMsg', mode, outMsg: message })))).endCell(),
-});
+export const payment = (messages, minBalance) => {
+  if (typeof minBalance !== 'bigint') throw new Error('payment: minBalance is required; pass 0n to switch the balance check off');
+  return {
+    minBalance,
+    outList: beginCell().store(storeOutList(messages.map(({ mode, message }) => ({ type: 'sendMsg', mode, outMsg: message })))).endCell(),
+  };
+};
 export const gasKeyChange = (newGasPublicKey) => ({ newGasPublicKey });
 
 const storeAction = (action) => (b) =>
