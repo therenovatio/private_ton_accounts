@@ -1,0 +1,35 @@
+# Private account abstraction on TON
+
+One hidden policy controls many TON wallets, and nothing on-chain states that those wallets share an owner. A policy is the rule that decides who may spend, for example "whoever knows this key". Each wallet stores only a salted hash that points to its policy. To spend, the owner supplies a zero-knowledge proof that the hidden policy approved this exact payment.
+
+## Status
+
+**This is an unaudited experiment. Do not use it to hold real funds.**
+
+- It is meant for local tests and TON testnet only.
+- The proving keys come from a throwaway local setup. Whoever runs such a setup could forge proofs.
+- It is **not quantum-safe yet**. A large enough quantum computer could forge the proofs used here. No quantum-safe replacement for the private proof is known to run on TON today, so the design keeps the proof system replaceable for each wallet and tracks the question as an [open TODO](docs/design.md#post-quantum-security-open-todo).
+- The design document describes more than the prototype builds. [docs/prototype.md](docs/prototype.md) says what exists.
+
+## Credit
+
+The idea is Vitalik Buterin's, published for Ethereum as [Private account abstraction](https://ethresear.ch/t/private-account-abstraction/26517) on 22 December 2026, joint work with [@ncsgy](https://x.com/VitalikButerin/status/2135383223748407527). This repository adapts it to TON. Neither of them has reviewed or endorsed this version.
+
+## Documentation
+
+- [docs/design.md](docs/design.md): the system design, its security and privacy limits, the post-quantum plan and the open questions.
+- [docs/prototype.md](docs/prototype.md): what is built, how to run it, exact byte layouts and measurements.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `circuits/` | Zero-knowledge circuits, written in Circom |
+| `contracts/` | A harness for measuring gas, written in Tolk. It is not a wallet. The proof verifier it needs is generated into `build/` and not committed |
+| `tests/` | Tests |
+| `scripts/` | Build and setup scripts |
+| `docs/` | Design and prototype documentation |
+
+## Licence
+
+This repository is licensed under the GNU General Public License, version 3 (GPL-3.0-only). See [LICENSE](LICENSE). The licences of the tools it uses are listed in [Licences](docs/prototype.md#licences).

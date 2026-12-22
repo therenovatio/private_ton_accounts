@@ -1,0 +1,7 @@
+node_modules/
+# Generated: ptau, zkey, r1cs, wasm, proofs, verifier code, downloaded prover
+build/
+.env
+.idea/
+.DS_Store
+*.log
